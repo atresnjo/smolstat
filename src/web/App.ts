@@ -9,7 +9,7 @@ import { Events } from "./pages/Events.ts"
 import { Overview } from "./pages/Overview.ts"
 import { People } from "./pages/People.ts"
 import { ApiClient, AuthTag, GetToken, ListSites, SitesTag } from "./queries.ts"
-import { cls, Icon, rangeInfo, ranges } from "./ui.ts"
+import { cls, Icon, Logo, rangeInfo, ranges } from "./ui.ts"
 
 export const Tab = Schema.Literals(["overview", "events", "people"])
 export type Tab = typeof Tab.Type
@@ -475,7 +475,7 @@ const SiteSettingsBody = (h: H, model: Model, site: Site, saving: boolean, delet
 
 const Brand = (h: H) =>
   h.span.class("mr-2 flex items-center gap-2 text-[17px] font-bold tracking-tight").children(
-    h.span.class("grid size-7 place-items-center rounded-lg bg-ink text-page").children(Icon(h, "chart", "size-4")),
+    Logo(h, "size-8"),
     "smolstat"
   )
 
