@@ -4,6 +4,7 @@ import type { View } from "@effect/ui"
 import { ToggleGroup } from "@effect/ui-kit"
 import type { Html } from "@effect/ui/html"
 import type { Range } from "../shared/Api.ts"
+import logo from "./favicon.svg"
 
 type H<M> = Html.H<M>
 
@@ -100,6 +101,9 @@ export const cls = {
 
 export const Icon = <M>(h: H<M>, name: string, size = "size-4") =>
   h.span.class("icon", `i-${name}`, size).attr("aria-hidden", "true")
+
+// The dither mark, also the favicon.
+export const Logo = <M>(h: H<M>, size: string) => h.img.attr("src", logo).attr("alt", "").class("block", size)
 
 export interface PanelOptions<M> {
   readonly icon: string

@@ -8,7 +8,7 @@ import { AsyncResult } from "effect/reactivity"
 import { Password } from "../shared/Api.ts"
 import { App, Tab } from "./App.ts"
 import { ApiClient, AuthTag, GetAuth } from "./queries.ts"
-import { cls, Icon } from "./ui.ts"
+import { cls, Logo } from "./ui.ts"
 
 export const GateMessage = UiSchema.TaggedEnum({
   UpdatedToken: { value: Schema.String },
@@ -98,7 +98,7 @@ type Model = typeof GateDef.model.Type
 
 const Brand = (h: H) =>
   h.span.class("flex items-center gap-2 text-sm font-semibold").children(
-    h.span.class("grid size-[22px] place-items-center rounded-md bg-ink text-page").children(Icon(h, "chart", "size-3.5")),
+    Logo(h, "size-6"),
     "smolstat"
   )
 
