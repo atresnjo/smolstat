@@ -1,0 +1,159 @@
+// Stateless view pieces and formatting shared by the pages. They take the
+// caller's `h`, so their handlers send the caller's messages.
+import type { View } from "@effect/ui"
+import { ToggleGroup } from "@effect/ui-kit"
+import type { Html } from "@effect/ui/html"
+import type { Range } from "../shared/Api.ts"
+
+type H<M> = Html.H<M>
+
+// Formatting
+
+const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 })
+export const formatCount = (n: number) => (n < 10_000 ? n.toLocaleString("en") : compact.format(n))
+
+export const formatDuration = (seconds: number) => {
+  if (seconds < 1) return "0s"
+  const m = Math.floor(seconds / 60)
+  const s = Math.round(seconds % 60)
+  return m === 0 ? `${s}s` : m < 60 ? `${m}m ${s}s` : `${Math.floor(m / 60)}h ${m % 60}m`
+}
+
+const regions = new Intl.DisplayNames(["en"], { type: "region" })
+const languages = new Intl.DisplayNames(["en"], { type: "language" })
+
+export const countryName = (code: string) => {
+  try {
+    return regions.of(code) ?? code
+  } catch {
+    return code
+  }
+}
+
+export const languageName = (tag: string) => {
+  try {
+    return languages.of(tag) ?? tag
+  } catch {
+    return tag
+  }
+}
+
+// Two regional indicator letters render as the country's flag.
+export const flag = (code: string) =>
+  /^[A-Z]{2}$/.test(code) ? String.fromCodePoint(...[...code].map((c) => 0x1f1a5 + c.charCodeAt(0))) : "🏳️"
+
+const relative = new Intl.RelativeTimeFormat("en", { numeric: "auto", style: "short" })
+
+export const timeAgo = (ts: number, now = Date.now()) => {
+  const seconds = Math.round((ts - now) / 1000)
+  const abs = Math.abs(seconds)
+  if (abs < 45) return "just now"
+  if (abs < 3600) return relative.format(Math.round(seconds / 60), "minute")
+  if (abs < 86400) return relative.format(Math.round(seconds / 3600), "hour")
+  if (abs < 86400 * 30) return relative.format(Math.round(seconds / 86400), "day")
+  return new Date(ts).toLocaleDateString("en", { month: "short", day: "numeric", year: "numeric" })
+}
+
+export const fullTime = (ts: number) =>
+  new Date(ts).toLocaleString("en", { dateStyle: "medium", timeStyle: "medium" })
+
+export interface RangeInfo {
+  readonly label: string
+  readonly icon: string
+  readonly phrase: string
+  readonly unit: string
+}
+
+export const ranges: ReadonlyArray<readonly [Range, RangeInfo]> = [
+  ["24h", { label: "24h", icon: "clock", phrase: "the last 24 hours", unit: "hour" }],
+  ["7d", { label: "7 days", icon: "calendar", phrase: "the last 7 days", unit: "day" }],
+  ["30d", { label: "30 days", icon: "calendar", phrase: "the last 30 days", unit: "day" }],
+  ["90d", { label: "90 days", icon: "calendar", phrase: "the last 90 days", unit: "day" }]
+]
+
+const fallbackRange: RangeInfo = { label: "7 days", icon: "calendar", phrase: "the last 7 days", unit: "day" }
+export const rangeInfo = (range: Range): RangeInfo => ranges.find(([r]) => r === range)?.[1] ?? fallbackRange
+
+// Class lists used in more than one place.
+
+export const cls = {
+  input:
+    "h-10 min-w-0 rounded-[10px] border border-line bg-surface px-3 text-ink placeholder:text-ink-3 transition-colors hover:border-ink-3/60 focus:border-mark focus:outline-none",
+  button:
+    "inline-flex h-10 cursor-pointer items-center gap-2 rounded-[10px] border border-line bg-surface px-3.5 text-ink transition-colors hover:border-ink-3/60 disabled:cursor-default disabled:opacity-60",
+  primary:
+    "inline-flex h-10 cursor-pointer items-center gap-2 rounded-[10px] border border-ink bg-ink px-4 font-medium text-page transition-opacity hover:opacity-90 disabled:opacity-60",
+  danger:
+    "inline-flex h-10 cursor-pointer items-center gap-2 rounded-[10px] border border-bad/40 bg-surface px-3.5 font-medium text-bad transition-colors hover:border-bad disabled:cursor-default disabled:opacity-50 disabled:hover:border-bad/40",
+  segmentedGroup: "inline-flex gap-0.5 rounded-xl border border-line bg-frame p-[3px]",
+  segment: (active: boolean) =>
+    [
+      "inline-flex h-[34px] cursor-pointer items-center gap-1.5 rounded-[9px] border px-3 text-[14px] transition-colors",
+      active ? "border-line bg-surface font-medium text-ink shadow-card" : "border-transparent text-ink-2 hover:text-ink"
+    ].join(" "),
+  miniTab: (active: boolean) =>
+    [
+      "cursor-pointer rounded-md px-2 py-0.5 text-[13px] transition-colors",
+      active ? "bg-surface text-ink shadow-card ring-1 ring-line" : "text-ink-3 hover:text-ink-2"
+    ].join(" ")
+}
+
+export const Icon = <M>(h: H<M>, name: string, size = "size-4") =>
+  h.span.class("icon", `i-${name}`, size).attr("aria-hidden", "true")
+
+export interface PanelOptions<M> {
+  readonly icon: string
+  readonly title: string
+  // Right side of the header: a caption or controls such as tabs.
+  readonly aside?: View.Input<M>
+  readonly frameClass?: string | undefined
+  readonly bodyClass?: string
+}
+
+const PanelHead = <M>(h: H<M>, options: PanelOptions<M>) =>
+  h.header.class("flex min-h-11 items-center gap-2.5 px-3 py-2 text-ink-3").children(
+    Icon(h, options.icon),
+    h.h2.class("text-[15px] font-normal text-ink-2").children(options.title),
+    options.aside !== undefined &&
+      h.div.class("ml-auto flex items-center gap-1 text-[13px] text-ink-3").children(options.aside)
+  )
+
+// The dashboard's card: a gray frame with a labelled header around a white
+// body. The caller's children land in the body.
+export const Panel = <M>(h: H<M>, options: PanelOptions<M>) =>
+  h.div
+    .class("min-w-0 rounded-xl border border-line bg-surface shadow-card", options.bodyClass ?? "p-5")
+    .forward((body) =>
+      h.section
+        .class("grid min-w-0 grid-rows-[auto_1fr] rounded-2xl border border-line bg-frame px-[5px] pb-[5px]", options.frameClass)
+        .children(PanelHead(h, options), body)
+    )
+
+// A small segmented switch, such as a panel's breakdown picker. `key`
+// names it among the caller's switches.
+export const MiniTabs = <M, T extends string>(
+  h: H<M>,
+  key: string,
+  label: string,
+  tabs: ReadonlyArray<readonly [T, string]>,
+  active: T,
+  onPick: (tab: T) => M
+) =>
+  ToggleGroup(h, {
+    key,
+    props: { value: [active], items: tabs.map(([tab]) => ({ value: tab })) },
+    // Pressing the pressed one asks for none; the choice stays.
+    onEmit: ({ value }) => {
+      const picked = tabs.find(([tab]) => tab === value[0])
+      return picked === undefined ? undefined : onPick(picked[0])
+    },
+    view: (toggleGroup) =>
+      toggleGroup.root(h.div.class("flex items-center gap-0.5 rounded-lg bg-flat-soft/70 p-0.5").attr("aria-label", label)).children(
+        ...tabs.map(([tab, text]) =>
+          toggleGroup.item({ element: h.button.attr("type", "button").class(cls.miniTab(tab === active)), value: tab }).children(text)
+        )
+      )
+  })
+
+export const EmptyNote = <M>(h: H<M>, text: string) =>
+  h.p.class("px-2 py-6 text-center text-ink-3").children(text)

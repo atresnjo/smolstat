@@ -1,0 +1,35 @@
+{
+  "name": "smolstat",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "dev": "bun scripts/build-assets.ts --watch & bun --watch src/server/main.ts",
+    "start": "bun src/server/main.ts",
+    "db:generate": "drizzle-kit generate && bun scripts/embed-migrations.ts",
+    "build": "bun scripts/build-assets.ts && bun build --compile --minify --bytecode --format=esm --compile-exec-argv=--smol src/server/main.ts --outfile dist/smolstat",
+    "typecheck": "tsc --noEmit",
+    "seed": "bun scripts/seed.ts",
+    "geoip": "sh scripts/geoip.sh",
+    "lint": "oxlint"
+  },
+  "dependencies": {
+    "@effect/platform-bun": "4.1.4",
+    "@effect/sql-sqlite-bun": "4.1.4",
+    "@effect/ui": "https://pkg.pr.new/Effect-TS/ui/@effect/ui@29c360d",
+    "@effect/ui-kit": "https://pkg.pr.new/Effect-TS/ui/@effect/ui-kit@29c360d",
+    "drizzle-orm": "1.0.0-rc.5",
+    "effect": "4.1.4",
+    "mmdb-lib": "3.0.5"
+  },
+  "devDependencies": {
+    "@hugeicons/core-free-icons": "4.4.0",
+    "@oxlint/plugins": "1.94.0",
+    "@types/bun": "latest",
+    "bun-plugin-tailwind": "0.1.2",
+    "drizzle-kit": "1.0.0-rc.5",
+    "oxlint": "1.94.0",
+    "tailwindcss": "4.3.5",
+    "typescript": "5"
+  }
+}

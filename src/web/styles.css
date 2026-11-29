@@ -1,0 +1,74 @@
+@import "tailwindcss";
+@import "./icons.gen.css";
+
+/* Design tokens. Utilities such as bg-frame or text-ink-2 read these, and the
+   dark block below swaps their values. */
+@theme {
+  --color-page: #ffffff;
+  --color-frame: #f6f6f5;
+  --color-surface: #ffffff;
+  --color-ink: #171717;
+  --color-ink-2: #5f5f5f;
+  --color-ink-3: #8b8b8b;
+  --color-line: #ebebea;
+  --color-grid: #f0f0ef;
+  --color-mark: #257de0;
+  --color-mark-soft: #e9f1fc;
+  --color-mark-empty: #ececeb;
+  --color-good: #16a34a;
+  --color-good-soft: #e9f7ee;
+  --color-bad: #d93025;
+  --color-bad-soft: #fdeeed;
+  --color-flat-soft: #f1f1f0;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --shadow-card: 0 1px 2px rgb(0 0 0 / 0.04), 0 1px 1px rgb(0 0 0 / 0.02);
+  /* How the sign-in form arrives. */
+  --animate-step-in: step-in 0.36s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+@keyframes step-in {
+  from {
+    opacity: 0;
+    filter: blur(4px);
+    transform: translateY(6px);
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-page: #111111;
+    --color-frame: #181818;
+    --color-surface: #1e1e1e;
+    --color-ink: #efefef;
+    --color-ink-2: #a3a3a3;
+    --color-ink-3: #7a7a7a;
+    --color-line: #2b2b2b;
+    --color-grid: #262626;
+    --color-mark: #338ced;
+    --color-mark-soft: #1c2a3b;
+    --color-mark-empty: #2c2c2c;
+    --color-good: #3ecf72;
+    --color-good-soft: #17301f;
+    --color-bad: #ff7a6b;
+    --color-bad-soft: #3a1f1c;
+    --color-flat-soft: #2a2a2a;
+    --shadow-card: 0 1px 2px rgb(0 0 0 / 0.3);
+  }
+}
+
+@layer base {
+  :root { color-scheme: light dark; }
+  body { @apply bg-page text-ink font-sans text-[15px] leading-[1.45] antialiased; }
+  :focus-visible { @apply outline-2 outline-offset-2 outline-mark; }
+}
+
+/* Icons: Hugeicons outlines drawn in currentColor through a mask. The
+   `.i-<name>` classes come from scripts/icons.ts. */
+@utility icon {
+  display: inline-block;
+  flex: none;
+  background: currentColor;
+  -webkit-mask: var(--i) center / contain no-repeat;
+  mask: var(--i) center / contain no-repeat;
+}
