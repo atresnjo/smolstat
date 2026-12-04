@@ -6,12 +6,13 @@ import { AsyncResult } from "effect/reactivity"
 import { Range, Site, SiteId } from "../shared/Api.ts"
 import { Dropdown } from "./Dropdown.ts"
 import { Events } from "./pages/Events.ts"
+import { Live } from "./pages/Live.ts"
 import { Overview } from "./pages/Overview.ts"
 import { People } from "./pages/People.ts"
 import { ApiClient, AuthTag, GetToken, ListSites, SitesTag } from "./queries.ts"
 import { cls, Icon, Logo, rangeInfo, ranges } from "./ui.ts"
 
-export const Tab = Schema.Literals(["overview", "events", "people"])
+export const Tab = Schema.Literals(["overview", "live", "events", "people"])
 export type Tab = typeof Tab.Type
 
 // Keeps the open view in the address bar, so a reload or a link lands on it.
@@ -193,15 +194,18 @@ type Button = ReturnType<H["button"]["attr"]>
 
 const tabs: ReadonlyArray<readonly [Tab, string, string]> = [
   ["overview", "Overview", "chart"],
+  ["live", "Live", "globe"],
   ["events", "Events", "list"],
   ["people", "People", "users"]
 ]
 
-const titles = { overview: "Overview", events: "Events", people: "People" } satisfies Record<Tab, string>
+const titles = { overview: "Overview", live: "Live", events: "Events", people: "People" } satisfies Record<Tab, string>
 
 const subtitle = (tab: Tab, domain: string, range: Range) =>
   tab === "overview"
     ? `Visitors and events for ${domain} over ${rangeInfo(range).phrase}`
+    : tab === "live"
+    ? `Who is on ${domain} right now, as it happens`
     : tab === "events"
     ? `Every event from ${domain} over ${rangeInfo(range).phrase}, newest first`
     : `People you identified on ${domain}`
@@ -280,7 +284,7 @@ const TopBarDialog = (
           icon: options.icon,
           part: (button) => dialog.trigger(button)
         }),
-        dialog.portal(h.dialog)?.children(
+        dialog.portal(h.div)?.children(
           dialog.backdrop(
             h.div.class(
               "fixed inset-0 bg-black/40 transition-opacity duration-150 data-[ending-style]:opacity-0 data-[starting-style]:opacity-0"
@@ -546,7 +550,7 @@ const PageHead = (h: H, model: Model, selected: Site) =>
       h.h1.class("text-[30px] leading-tight font-semibold tracking-tight").children(titles[model.tab]),
       h.p.class("mt-1.5 text-[17px] text-ink-2").children(subtitle(model.tab, selected.domain, model.range))
     ),
-    model.tab !== "people" &&
+    model.tab !== "people" && model.tab !== "live" &&
       ToggleGroup(h, {
         key: "range",
         props: { value: [model.range], items: ranges.map(([range]) => ({ value: range })) },
@@ -584,6 +588,8 @@ const Page = (h: H, model: Model, site: Site) => {
         props: { site: site.id, domain: site.domain, range: model.range },
         onEmit: { RequestedEvent: ({ name }) => AppMessage.RequestedEventOverview({ name }) }
       })
+    case "live":
+      return Live(h, { key: site.id, props: { site: site.id, domain: site.domain } })
     case "events":
       return Events(h, {
         key: `${site.id}:${model.seed}`,

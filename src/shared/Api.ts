@@ -139,6 +139,38 @@ export const PeoplePage = Schema.Struct({
 })
 export interface PeoplePage extends Schema.Schema.Type<typeof PeoplePage> {}
 
+// Who is on a site right now: visitors seen in the last few minutes, as the
+// live view's stream sends them (see /api/live/:site).
+export const LiveVisitor = Schema.Struct({
+  // A short key for the visitor, stable while they stay
+  id: Schema.String,
+  country: Schema.NullOr(Schema.String),
+  // the page of their latest event
+  path: Schema.String,
+  browser: Schema.NullOr(Schema.String),
+  os: Schema.NullOr(Schema.String),
+  device: Schema.NullOr(Schema.String),
+  userId: Schema.NullOr(Schema.String),
+  // their first and latest event in the window
+  since: Schema.Number,
+  seen: Schema.Number
+})
+export interface LiveVisitor extends Schema.Schema.Type<typeof LiveVisitor> {}
+
+export const LiveSnapshot = Schema.Struct({
+  // the server's clock, so "seen 20s ago" doesn't depend on the browser's
+  now: Schema.Number,
+  // how many visitors were active in the window
+  visitors: Schema.Number,
+  // visitors per country code, busiest first; "" is unknown
+  countries: Schema.Array(Schema.Tuple([Schema.String, Schema.Number])),
+  // the most recently active visitors
+  people: Schema.Array(LiveVisitor),
+  // events since the last snapshot, as [country, path], for the globe to flash
+  pings: Schema.Array(Schema.Tuple([Schema.String, Schema.String]))
+})
+export interface LiveSnapshot extends Schema.Schema.Type<typeof LiveSnapshot> {}
+
 export class SiteNotFound extends Schema.TaggedError<SiteNotFound>()(
   "SiteNotFound",
   { id: Schema.String },

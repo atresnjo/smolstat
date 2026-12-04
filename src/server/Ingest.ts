@@ -4,6 +4,7 @@ import type { IncomingEvent, Props } from "../shared/Api.ts"
 import { Db } from "./db/Db.ts"
 import { events, profiles, sessions, settings } from "./db/schema.ts"
 import { GeoIp } from "./GeoIp.ts"
+import { Live } from "./Live.ts"
 import { Sites } from "./Sites.ts"
 import { isBot, parseUserAgent } from "./userAgent.ts"
 
@@ -95,6 +96,7 @@ export class Ingest extends Context.Service<Ingest, {
       const db = yield* Db
       const sites = yield* Sites
       const geo = yield* GeoIp
+      const live = yield* Live
       const secret = yield* loadSecret
       const queue = yield* Queue.dropping<Write, Cause.Done>(queueCapacity)
       const startedAt = Date.now()
@@ -270,6 +272,17 @@ export class Ingest extends Context.Service<Ingest, {
           exitPath: pageview ? url.pathname : session.exitPath
         }
         open.set(key, session)
+        // Server sends have no browser, so nobody to show on the live view.
+        if (!fromServer) {
+          live.record(site.id, visitor, {
+            country,
+            path: url.pathname,
+            browser: agent?.browser ?? null,
+            os: agent?.os ?? null,
+            device: agent?.device ?? null,
+            userId: session.userId
+          }, now)
+        }
 
         return Queue.offerUnsafe(queue, {
           event: {

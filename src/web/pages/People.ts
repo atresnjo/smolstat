@@ -156,7 +156,7 @@ export const PeopleNoDeps = PeopleDef.make({
       ClickedPerson: ({ userId }) => $.emit(PeopleEvents.RequestedPerson({ userId }))
     }),
   view: (h, model) => {
-    const page = Option.orElse(AsyncResult.value(h.queries.page), () => h.previous.page)
+    const page = AsyncResult.value(h.queries.page)
     const total = Option.match(page, { onNone: () => "", onSome: (p) => `${formatCount(p.total)} ${p.total === 1 ? "person" : "people"}` })
     return Panel(h, { icon: "users", title: "People", aside: total, bodyClass: "overflow-hidden p-0" }).children(
       Search(h, model.q),
