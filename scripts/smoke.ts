@@ -1,0 +1,204 @@
+// End-to-end check of a built smolstat: sign up, add a site, send events and
+// read them back through every surface (live stream, stats, events, MCP).
+//
+//   bun scripts/smoke.ts dist/smolstat           starts the binary on a fresh database
+//   bun scripts/smoke.ts --url http://host:3000   checks a running server; needs SETUP_TOKEN
+//
+// CI runs it against the compiled binary and the Docker image.
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+const args = process.argv.slice(2)
+const urlFlag = args.indexOf("--url")
+const binary = urlFlag === -1 ? args[0] : undefined
+if (binary === undefined && urlFlag === -1) throw new Error("Pass a binary path or --url <base>")
+
+const setupToken = process.env.SETUP_TOKEN ?? `smoke-${crypto.randomUUID()}`
+const port = 3900 + Math.floor(Math.random() * 90)
+const base = urlFlag === -1 ? `http://127.0.0.1:${port}` : args[urlFlag + 1]!
+
+let server: ReturnType<typeof Bun.spawn> | undefined
+let dir: string | undefined
+let failed = false
+
+const step = async (name: string, run: () => Promise<void>) => {
+  const started = performance.now()
+  try {
+    await run()
+    console.log(`ok   ${name} (${Math.round(performance.now() - started)}ms)`)
+  } catch (error) {
+    failed = true
+    console.log(`FAIL ${name}: ${error instanceof Error ? error.message : String(error)}`)
+    throw error
+  }
+}
+
+const expectStatus = (response: Response, status: number, what: string) => {
+  if (response.status !== status) throw new Error(`${what}: expected ${status}, got ${response.status}`)
+}
+
+const waitFor = async (check: () => Promise<boolean>, what: string, ms = 10_000) => {
+  const until = Date.now() + ms
+  while (Date.now() < until) {
+    if (await check().catch(() => false)) return
+    await Bun.sleep(100)
+  }
+  throw new Error(`timed out waiting for ${what}`)
+}
+
+// What the tracker script posts.
+interface Beacon {
+  readonly s: string
+  readonly n: string
+  readonly u?: string
+  readonly r?: string
+  readonly i?: string
+  readonly p?: Readonly<Record<string, string | number | boolean>>
+}
+
+const browser = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+let cookie = ""
+const api = (path: string, init: RequestInit = {}) =>
+  fetch(`${base}${path}`, { ...init, headers: { cookie, "content-type": "application/json", ...init.headers } })
+
+try {
+  if (binary !== undefined) {
+    dir = await mkdtemp(join(tmpdir(), "smolstat-smoke-"))
+    server = Bun.spawn([binary], {
+      env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATABASE_PATH: join(dir, "smoke.db"), SETUP_TOKEN: setupToken },
+      stdout: "inherit",
+      stderr: "inherit"
+    })
+  }
+
+  await step("health", () => waitFor(async () => (await fetch(`${base}/health`)).ok, "/health"))
+
+  await step("dashboard and tracker script are served", async () => {
+    const page = await fetch(`${base}/`)
+    expectStatus(page, 200, "/")
+    if (!(await page.text()).includes("<script")) throw new Error("/ has no script tag")
+    const script = await fetch(`${base}/script.js`)
+    expectStatus(script, 200, "/script.js")
+  })
+
+  await step("the API needs a session", async () => {
+    expectStatus(await fetch(`${base}/api/sites`), 401, "/api/sites signed out")
+    expectStatus(await fetch(`${base}/api/live/smoke`), 401, "/api/live signed out")
+  })
+
+  await step("create the admin and sign in", async () => {
+    const response = await api("/api/auth/setup", {
+      method: "POST",
+      body: JSON.stringify({ token: setupToken, password: "smoke-test-password" })
+    })
+    expectStatus(response, 204, "setup")
+    cookie = response.headers.getSetCookie()[0]?.split(";")[0] ?? ""
+    const state = await (await api("/api/auth")).json()
+    if (state.state !== "signedIn") throw new Error(`auth state is ${state.state}`)
+  })
+
+  await step("add a site", async () => {
+    const response = await api("/api/sites", { method: "POST", body: JSON.stringify({ id: "smoke", domain: "smoke.test" }) })
+    expectStatus(response, 200, "create site")
+  })
+
+  // Opened before the events, so it sees them arrive.
+  const live = await api("/api/live/smoke", { headers: { accept: "text/event-stream" } })
+  const frames = live.body!.pipeThrough(new TextDecoderStream()).getReader()
+  let buffered = ""
+  const nextSnapshot = async () => {
+    while (true) {
+      const end = buffered.indexOf("\n\n")
+      if (end !== -1) {
+        const message = buffered.slice(0, end)
+        buffered = buffered.slice(end + 2)
+        const data = message.split("\n").find((line) => line.startsWith("data: "))
+        if (data !== undefined) return JSON.parse(data.slice(6))
+        continue
+      }
+      const { value, done } = await frames.read()
+      if (done) throw new Error("the live stream ended")
+      buffered += value
+    }
+  }
+
+  await step("live stream opens with an empty site", async () => {
+    expectStatus(live, 200, "/api/live")
+    if (!live.headers.get("content-type")?.startsWith("text/event-stream")) throw new Error("not an event stream")
+    const first = await nextSnapshot()
+    if (first.visitors !== 0) throw new Error(`expected 0 live visitors, got ${first.visitors}`)
+  })
+
+  await step("ingest takes events and drops what it should", async () => {
+    const send = (body: Beacon, agent = browser) =>
+      fetch(`${base}/api/event`, {
+        method: "POST",
+        headers: { "content-type": "text/plain", "user-agent": agent, "x-forwarded-for": "10.1.2.3", "cf-ipcountry": "BA" },
+        body: JSON.stringify(body)
+      })
+    expectStatus(await send({ s: "smoke", n: "pageview", u: "https://smoke.test/pricing", r: "https://news.ycombinator.com/" }), 202, "pageview")
+    expectStatus(await send({ s: "smoke", n: "signup", u: "https://smoke.test/pricing", p: { plan: "pro" } }), 202, "custom event")
+    expectStatus(await send({ s: "smoke", n: "$identify", u: "https://smoke.test/", i: "user-1", p: { email: "a@b.c" } }), 202, "identify")
+    expectStatus(await send({ s: "smoke", n: "pageview" }), 400, "malformed event")
+  })
+
+  await step("live stream shows the visitor", async () => {
+    const until = Date.now() + 5_000
+    while (Date.now() < until) {
+      const snapshot = await nextSnapshot()
+      if (snapshot.visitors === 1) {
+        const [person] = snapshot.people
+        if (person.country !== "BA" || person.path !== "/pricing") throw new Error(`unexpected visitor ${JSON.stringify(person)}`)
+        if (!snapshot.pings.some(([, path]: [string, string]) => path === "/pricing")) throw new Error("no ping for the pageview")
+        return
+      }
+    }
+    throw new Error("no snapshot with the visitor")
+  })
+  await frames.cancel()
+
+  await step("stats, events and people read the writes", () =>
+    waitFor(async () => {
+      const stats = await (await api("/api/stats/smoke?range=24h")).json()
+      const events = await (await api("/api/events/smoke?range=24h")).json()
+      const people = await (await api("/api/people/smoke")).json()
+      return stats.totals.pageviews === 1 && stats.totals.events === 1 &&
+        stats.breakdowns.referrers.some((row: { name: string }) => row.name === "news.ycombinator.com") &&
+        events.total === 2 && people.total === 1
+    }, "the batch writer to flush"))
+
+  await step("MCP answers with the API token", async () => {
+    const { token } = await (await api("/api/auth/token")).json()
+    const response = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "1" } }
+      })
+    })
+    expectStatus(response, 200, "/mcp initialize")
+    if (!(await response.text()).includes("serverInfo")) throw new Error("no serverInfo in the initialize result")
+    expectStatus(await fetch(`${base}/mcp`, { method: "POST" }), 401, "/mcp without a token")
+  })
+
+  if (server !== undefined) {
+    await step("shuts down cleanly", async () => {
+      server!.kill("SIGTERM")
+      const code = await Promise.race([server!.exited, Bun.sleep(10_000).then(() => "timeout")])
+      if (code === "timeout") throw new Error("still running 10s after SIGTERM")
+      server = undefined
+    })
+  }
+} catch {
+  failed = true
+} finally {
+  server?.kill("SIGKILL")
+  if (dir !== undefined) await rm(dir, { recursive: true, force: true })
+}
+
+console.log(failed ? "smoke test failed" : "smoke test passed")
+process.exit(failed ? 1 : 0)
