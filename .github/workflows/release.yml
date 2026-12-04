@@ -4,13 +4,24 @@ on:
   push:
     tags: ["v*"]
 
+# Two pushes of one tag never publish at once.
+concurrency:
+  group: release-${{ github.ref }}
+
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
+  # The same gate as every pull request. Nothing below runs unless it passes.
+  checks:
+    uses: ./.github/workflows/checks.yml
+
   image:
+    needs: checks
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
@@ -38,20 +49,21 @@ jobs:
           cache-to: type=gha,mode=max
 
   binaries:
+    needs: checks
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      # The binaries the checks compiled and smoke-tested, not a new build.
+      - uses: actions/download-artifact@v4
         with:
-          bun-version-file: package.json
-      - run: bun install --frozen-lockfile
-      - run: bun test
-      - name: Compile
-        run: bun scripts/compile.ts linux-x64 linux-arm64 darwin-x64 darwin-arm64
-      - name: Smoke test
-        run: bun scripts/smoke.ts dist/smolstat-linux-x64
+          pattern: smolstat-*
+          path: dist
+          merge-multiple: true
       - name: Checksums
-        run: cd dist && sha256sum smolstat-* > SHA256SUMS
-      - run: gh release create "$GITHUB_REF_NAME" dist/smolstat-* dist/SHA256SUMS --generate-notes
+        run: |
+          chmod +x dist/smolstat-*
+          cd dist && sha256sum smolstat-* > SHA256SUMS && cat SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" dist/smolstat-* dist/SHA256SUMS --generate-notes --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}

@@ -75,18 +75,18 @@ On first start the log prints a setup token. Open the dashboard, enter it and pi
 
 ## Checks
 
-CI runs these on every pull request, all with Bun:
+`bun run ci` runs every check, the same script GitHub runs on each pull request and before each release:
 
-```sh
-bun run lint        # oxlint with the anti-slop rules
-bun run typecheck   # tsc
-bun test
-bun run build       # assets + binary for this machine
-bun run smoke       # starts dist/smolstat on a fresh database and goes through
-                    # setup, ingest, the live stream, stats, events, people and MCP
-```
+1. lint (oxlint with the anti-slop rules)
+2. type check (tsc)
+3. `bun test`
+4. build the binary
+5. generated files are committed: assets, migrations, the globe data, and no schema change without its migration
+6. smoke test: starts `dist/smolstat` on a fresh database and goes through setup, ingest, the live stream, stats, events, people and MCP
 
-It also checks that generated files (assets, migrations, the globe) are committed, compiles and smoke-tests the release binaries for Linux x64/arm64 and macOS arm64 on their own runners, cross-compiles macOS x64, and smoke-tests the Docker image. A `v*` tag publishes the image to GHCR and the binaries, with checksums, to a GitHub release.
+`bun run ci --skip smoke,test` leaves steps out.
+
+On GitHub the checks also compile and smoke-test the binaries for Linux x64/arm64 and macOS arm64 on their own runners, cross-compile macOS x64, and smoke-test the Docker image. A `v*` tag runs all of that first, then publishes the image to GHCR and the tested binaries, with checksums, to a GitHub release.
 
 ## Track
 

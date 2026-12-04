@@ -10,6 +10,7 @@
     "db:generate": "drizzle-kit generate && bun scripts/embed-migrations.ts",
     "build": "bun scripts/compile.ts",
     "test": "bun test",
+    "ci": "bun scripts/ci.ts",
     "smoke": "bun scripts/smoke.ts dist/smolstat",
     "typecheck": "tsc --noEmit",
     "seed": "bun scripts/seed.ts",
