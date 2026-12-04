@@ -1,6 +1,6 @@
 import { Component, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
-import { Match, Option, Schema } from "effect"
+import { Match, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { type Dimension, type Point, Range, type Row, type Stats } from "../../shared/Api.ts"
 import { GetStats } from "../queries.ts"
@@ -346,11 +346,7 @@ export const OverviewNoDeps = OverviewDef.make({
     }),
   view: (h, model) =>
     AsyncResult.match(h.queries.stats, {
-      onInitial: () =>
-        Option.match(h.previous.stats, {
-          onNone: () => h.p.class("text-ink-2").children("Loading stats…"),
-          onSome: (stats) => StatsView(h, stats, model, h.props)
-        }),
+      onInitial: () => h.p.class("text-ink-2").children("Loading stats…"),
       onFailure: () => h.p.class("text-bad").children("Couldn't load stats for this site."),
       onSuccess: ({ value }) => StatsView(h, value, model, h.props)
     })

@@ -363,7 +363,7 @@ export const EventsNoDeps = EventsDef.make({
     }),
   view: (h, model) => {
     const facets = Option.getOrUndefined(AsyncResult.value(h.queries.facets))
-    const page = Option.orElse(AsyncResult.value(h.queries.page), () => h.previous.page)
+    const page = AsyncResult.value(h.queries.page)
     const total = Option.match(page, { onNone: () => "", onSome: (p) => `${formatCount(p.total)} ${p.total === 1 ? "event" : "events"}` })
     return Panel(h, { icon: "list", title: "Events", aside: total, bodyClass: "overflow-hidden p-0" }).children(
       Toolbar(h, model, facets),
@@ -374,7 +374,7 @@ export const EventsNoDeps = EventsDef.make({
           onSome: (p) =>
             p.rows.length === 0
               ? Empty(h, activeFilters(model) > 0)
-              : h.div.class(AsyncResult.isInitial(h.queries.page) && "opacity-70 transition-opacity").children(
+              : h.div.class(h.queries.page.waiting && "opacity-70 transition-opacity").children(
                 Table(h, p, model),
                 Footer(h, p)
               )

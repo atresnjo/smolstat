@@ -1,4 +1,4 @@
-import { Context, Duration, Effect, Layer, Option, Schema } from "effect"
+import { Context, Duration, Effect, Layer, Option, Queue, Schema, Stream } from "effect"
 import { HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { Api, IncomingEvent } from "../shared/Api.ts"
@@ -7,6 +7,7 @@ import { assets } from "./assets.gen.ts"
 import { Auth, sessionDays } from "./Auth.ts"
 import { GeoIp } from "./GeoIp.ts"
 import { Ingest, type RequestInfo } from "./Ingest.ts"
+import { Live } from "./Live.ts"
 import { Rollups } from "./Rollups.ts"
 import { Sites } from "./Sites.ts"
 
@@ -133,6 +134,29 @@ const IngestRoutes = HttpRouter.use(Effect.fnUntraced(function* (router) {
     ))
 })).pipe(Layer.provide(Ingest.layer))
 
+// Server-sent events for the live view: a JSON LiveSnapshot per message,
+// whenever who is on the site changes. Behind the Guard like the rest of /api.
+const LiveRoutes = HttpRouter.use(Effect.fnUntraced(function* (router) {
+  const live = yield* Live
+  const sites = yield* Sites
+  const encoder = new TextEncoder()
+
+  yield* router.add("GET", "/api/live/:site", (request) =>
+    Effect.gen(function* () {
+      const siteId = decodeURIComponent(new URL(request.url, "http://local").pathname.slice("/api/live/".length))
+      if ((yield* sites.lookup(siteId)) === undefined) return HttpServerResponse.text("Site not found", { status: 404 })
+      const frames = Stream.callback<Uint8Array>((queue) =>
+        Effect.acquireRelease(
+          Effect.sync(() => live.watch(siteId, (frame) => Queue.offerUnsafe(queue, encoder.encode(`data: ${frame}\n\n`)))),
+          (stop) => Effect.sync(stop)
+        ), { bufferSize: 16, strategy: "sliding" })
+      return HttpServerResponse.stream(frames, {
+        contentType: "text/event-stream",
+        headers: { "cache-control": "no-store", "x-accel-buffering": "no" }
+      })
+    }))
+}))
+
 const AssetRoutes = HttpRouter.use(Effect.fnUntraced(function* (router) {
   for (const { path, ...asset } of assets) {
     const cacheControl = path === "/" || path === "/script.js"
@@ -208,10 +232,10 @@ const Guard = HttpRouter.middleware(
 )
 
 // Shared by the API, the MCP tools and ingest, so each is built once.
-const Services = Layer.mergeAll(Analytics.layer, GeoIp.layer, Auth.layer).pipe(
+const Services = Layer.mergeAll(Analytics.layer, GeoIp.layer, Auth.layer, Live.layer).pipe(
   Layer.provideMerge(Layer.mergeAll(Sites.layer, Rollups.layer))
 )
 
-export const AppRoutes = Layer.mergeAll(ApiRoutes, McpRoutes, IngestRoutes, AssetRoutes, Guard).pipe(
+export const AppRoutes = Layer.mergeAll(ApiRoutes, McpRoutes, IngestRoutes, LiveRoutes, AssetRoutes, Guard).pipe(
   Layer.provide(Services)
 )

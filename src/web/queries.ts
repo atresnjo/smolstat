@@ -1,7 +1,7 @@
 import { Query } from "@effect/ui"
-import { Context, Effect, Layer, Schema } from "effect"
+import { Context, Effect, Layer, Option, Queue, Schema, Stream } from "effect"
 import { HttpApiClient } from "effect/http-api"
-import { Api, AuthState, EventFilters, EventPage, Facets, PeoplePage, Range, Site, SiteNotFound, Stats } from "../shared/Api.ts"
+import { Api, AuthState, EventFilters, EventPage, Facets, LiveSnapshot, PeoplePage, Range, Site, SiteNotFound, Stats } from "../shared/Api.ts"
 
 export const SitesTag = Query.Tag("sites")
 // Signing in, signing out and creating the account invalidate it.
@@ -130,4 +130,30 @@ export class GetPeople extends Query.Service<GetPeople>()("smolstat/GetPeople", 
         siteErrors(client.explore.people({ params: { site }, query: q === "" ? { limit } : { q, limit } }))
     })
   ).pipe(Layer.provide(ApiClient.layer))
+}
+
+const decodeSnapshot = Schema.decodeUnknownOption(Schema.fromJsonString(LiveSnapshot))
+
+// Who is on a site right now, pushed by the server over server-sent events
+// whenever it changes. Every view of one site shares the one connection, and
+// it closes a few seconds after the last view goes. EventSource reconnects
+// by itself after a dropped connection.
+export class WatchLive extends Query.StreamService<WatchLive>()("smolstat/WatchLive", {
+  args: { site: Schema.String },
+  success: LiveSnapshot,
+  idleTimeToLive: "5 seconds"
+}) {
+  static readonly layer = this.toLayer(({ site }) =>
+    Stream.callback<LiveSnapshot>((queue) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          const source = new EventSource(`/api/live/${encodeURIComponent(site)}`)
+          source.addEventListener("message", (event) => {
+            Option.map(decodeSnapshot(event.data), (snapshot) => Queue.offerUnsafe(queue, snapshot))
+          })
+          return source
+        }),
+        (source) => Effect.sync(() => source.close())
+      ), { bufferSize: 4, strategy: "sliding" })
+  )
 }

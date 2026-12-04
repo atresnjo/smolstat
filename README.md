@@ -4,7 +4,7 @@
 
 Small self-hosted analytics. One binary, SQLite, no cookies.
 
-Tracks pageviews, custom events, visits, referrers, UTM tags, countries, devices and identified users. Has a dashboard and an MCP server.
+Tracks pageviews, custom events, visits, referrers, UTM tags, countries, devices and identified users. Has a dashboard with a live globe of who is on your site, and an MCP server.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/overview-dark.png">
@@ -19,6 +19,19 @@ Tracks pageviews, custom events, visits, referrers, UTM tags, countries, devices
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/people-dark.png">
   <img src="assets/screenshots/people-light.png" alt="People" width="49%">
 </picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/live-dark.png">
+  <img src="assets/screenshots/live-light.png" alt="Live">
+</picture>
+
+## Live
+
+The Live tab shows everyone seen in the last 5 minutes: a globe with a dot per country and a ring for each event as it arrives, the countries, and each visitor's page, browser and time on site.
+
+It costs next to nothing on either end. The server keeps who is live in memory (about 30 ns per event on the ingest path, no database reads) and pushes a snapshot over server-sent events at most once a second, only when something changed and only to dashboards that are open. The globe is WebGL: the land is one static buffer of ~8,600 dots, so a frame is two draw calls and a couple of uniforms, the rings grow in the shaders, and it stops drawing off screen, in background tabs, and with reduced motion once nothing moves. With 100 live visitors the page's main thread stays about 95% idle.
+
+`bun scripts/live-traffic.ts [baseUrl] [site] [domain]` sends made-up visitors to watch it with.
 
 ## Stack
 
