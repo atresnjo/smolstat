@@ -1,11 +1,12 @@
-import { Component, UiSchema } from "@effect/ui"
+import { Command, Component, Router, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Input } from "@effect/ui-kit"
 import { Layer, Match, Option, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { type EventFilters, type EventPage, type EventRow, type Facets, Range } from "../../shared/Api.ts"
+import type { EventFilters, EventPage, EventRow, Facets } from "../../shared/Api.ts"
 import { Dropdown } from "../Dropdown.ts"
 import { GetEvents, GetFacets } from "../queries.ts"
+import { DashboardRoute } from "../routes.ts"
 import { cls, countryName, flag, formatCount, fullTime, Icon, Panel, timeAgo } from "../ui.ts"
 
 export const EventsMessage = UiSchema.TaggedEnum({
@@ -29,39 +30,51 @@ type EventsMessage = typeof EventsMessage.Type
 const pageSize = 50
 const maxRows = 500
 
+const EventsRoute = DashboardRoute.subset(["Events"])
+type Search = typeof EventsRoute.Type["search"]
+
+// The filters are in the route: the URL is their only copy. The page keeps
+// how many rows it shows and which one is open.
 const EventsModel = Schema.Struct({
-  name: Schema.String,
-  country: Schema.String,
-  device: Schema.String,
-  browser: Schema.String,
-  os: Schema.String,
-  path: Schema.String,
-  person: Schema.String,
-  prop: Schema.String,
   limit: Schema.Number,
   expanded: Schema.NullOr(Schema.Number)
 })
 type Model = typeof EventsModel.Type
 
+// The filters as the toolbar shows them: "" for none.
+interface Shown {
+  readonly name: string
+  readonly country: string
+  readonly device: string
+  readonly browser: string
+  readonly os: string
+  readonly path: string
+  readonly person: string
+  readonly prop: string
+}
+const shown = (search: Search): Shown => ({
+  name: search.name ?? "",
+  country: search.country ?? "",
+  device: search.device ?? "",
+  browser: search.browser ?? "",
+  os: search.os ?? "",
+  path: search.path ?? "",
+  person: search.person ?? "",
+  prop: search.prop ?? ""
+})
+
 const EventsDef = Html.component({
   name: "Events",
-  // initialName and initialPerson seed the filters when the view opens from
-  // a click elsewhere; the app re-keys the view to apply new ones.
-  props: Schema.Struct({
-    site: Schema.String,
-    range: Range,
-    initialName: Schema.String,
-    initialPerson: Schema.String
-  }),
+  props: Schema.Struct({ route: EventsRoute, site: Schema.String }),
   model: EventsModel,
   message: EventsMessage,
   queries: {
     page: {
       query: GetEvents,
       debounce: "250 millis",
-      args: ({ props, model }) => ({ site: props.site, filters: toFilters(props.range, model) })
+      args: ({ props, model }) => ({ site: props.site, filters: toFilters(props.route.search, model.limit) })
     },
-    facets: { query: GetFacets, args: ({ props }) => ({ site: props.site, range: props.range }) }
+    facets: { query: GetFacets, args: ({ props }) => ({ site: props.site, range: props.route.search.range }) }
   }
 })
 
@@ -73,23 +86,23 @@ const filterValue = (value: string) => {
   return trimmed === "" ? undefined : trimmed
 }
 
-const toFilters = (range: Range, model: Model): EventFilters => ({
-  range,
-  limit: model.limit,
-  name: filterValue(model.name),
-  country: filterValue(model.country),
-  device: filterValue(model.device),
-  browser: filterValue(model.browser),
-  os: filterValue(model.os),
-  path: filterValue(model.path),
-  person: filterValue(model.person),
-  prop: model.prop.includes("=") ? model.prop.trim() : undefined
-})
+const toFilters = (search: Search, limit: number): EventFilters => {
+  const filters = shown(search)
+  return {
+    range: search.range,
+    limit,
+    name: filterValue(filters.name),
+    country: filterValue(filters.country),
+    device: filterValue(filters.device),
+    browser: filterValue(filters.browser),
+    os: filterValue(filters.os),
+    path: filterValue(filters.path),
+    person: filterValue(filters.person),
+    prop: filters.prop.includes("=") ? filters.prop.trim() : undefined
+  }
+}
 
-const activeFilters = (model: Model) =>
-  [model.name, model.country, model.device, model.browser, model.os, model.path, model.person, model.prop].filter(
-    (value) => value.trim() !== ""
-  ).length
+const activeFilters = (filters: Shown) => Object.values(filters).filter((value) => value.trim() !== "").length
 
 // Toolbar
 
@@ -124,15 +137,15 @@ const FilterInput = (
       .attrs({ placeholder, "aria-label": placeholder, autocomplete: "off", spellcheck: "false" })
   )
 
-const Toolbar = (h: H, model: Model, facets: Facets | undefined) => {
+const Toolbar = (h: H, filters: Shown, facets: Facets | undefined) => {
   const values = (list: ReadonlyArray<string> | undefined) => (list ?? []).map((v) => [v, v] as const)
-  const active = activeFilters(model)
+  const active = activeFilters(filters)
   return h.div.class("flex flex-wrap items-center gap-2 border-b border-line p-3").children(
     FilterSelect(
       h,
       "name",
       "All events",
-      model.name,
+      filters.name,
       (facets?.names ?? []).map((row) => [row.name, `${row.name} · ${formatCount(row.count)}`] as const),
       (value) => EventsMessage.SelectedEventName({ value })
     ),
@@ -140,16 +153,16 @@ const Toolbar = (h: H, model: Model, facets: Facets | undefined) => {
       h,
       "country",
       "All countries",
-      model.country,
+      filters.country,
       (facets?.countries ?? []).map((code) => [code, `${flag(code)} ${countryName(code)}`] as const),
       (value) => EventsMessage.SelectedCountry({ value })
     ),
-    FilterSelect(h, "device", "All devices", model.device, values(facets?.devices), (value) => EventsMessage.SelectedDevice({ value })),
-    FilterSelect(h, "browser", "All browsers", model.browser, values(facets?.browsers), (value) => EventsMessage.SelectedBrowser({ value })),
-    FilterSelect(h, "os", "All systems", model.os, values(facets?.os), (value) => EventsMessage.SelectedOs({ value })),
-    FilterInput(h, "file", "Path contains", model.path, (value) => EventsMessage.UpdatedPathFilter({ value })),
-    FilterInput(h, "user", "Person id", model.person, (value) => EventsMessage.UpdatedPersonFilter({ value })),
-    FilterInput(h, "tag", "property=value", model.prop, (value) => EventsMessage.UpdatedPropFilter({ value })),
+    FilterSelect(h, "device", "All devices", filters.device, values(facets?.devices), (value) => EventsMessage.SelectedDevice({ value })),
+    FilterSelect(h, "browser", "All browsers", filters.browser, values(facets?.browsers), (value) => EventsMessage.SelectedBrowser({ value })),
+    FilterSelect(h, "os", "All systems", filters.os, values(facets?.os), (value) => EventsMessage.SelectedOs({ value })),
+    FilterInput(h, "file", "Path contains", filters.path, (value) => EventsMessage.UpdatedPathFilter({ value })),
+    FilterInput(h, "user", "Person id", filters.person, (value) => EventsMessage.UpdatedPersonFilter({ value })),
+    FilterInput(h, "tag", "property=value", filters.prop, (value) => EventsMessage.UpdatedPropFilter({ value })),
     active > 0 &&
       h.button
         .attr("type", "button")
@@ -331,49 +344,53 @@ const Empty = (h: H, filtered: boolean) =>
   )
 
 export const EventsNoDeps = EventsDef.make({
-  init: ({ props }) => ({
-    name: props.initialName,
-    country: "",
-    device: "",
-    browser: "",
-    os: "",
-    path: "",
-    person: props.initialPerson,
-    prop: "",
-    limit: pageSize,
-    expanded: null
-  }),
-  update: ($, message) =>
-    Match.valueTags(message, {
-      SelectedEventName: ({ value }) => $.evolve({ name: value, limit: pageSize }),
-      SelectedCountry: ({ value }) => $.evolve({ country: value, limit: pageSize }),
-      SelectedDevice: ({ value }) => $.evolve({ device: value, limit: pageSize }),
-      SelectedBrowser: ({ value }) => $.evolve({ browser: value, limit: pageSize }),
-      SelectedOs: ({ value }) => $.evolve({ os: value, limit: pageSize }),
-      UpdatedPathFilter: ({ value }) => $.evolve({ path: value, limit: pageSize }),
-      UpdatedPersonFilter: ({ value }) => $.evolve({ person: value, limit: pageSize }),
-      UpdatedPropFilter: ({ value }) => $.evolve({ prop: value, limit: pageSize }),
+  init: () => ({ limit: pageSize, expanded: null }),
+  update: ($, message) => {
+    // A filter goes in the URL, "" takes it out, and the list starts at its
+    // first page again. The new route comes back as props, through the App.
+    const filter = (search: Router.SearchPatch<typeof $.props.route>) =>
+      $.evolve({ limit: pageSize }).run(Command.asNoop(Router.patchSearch(DashboardRoute, $.props.route, search)))
+    return Match.valueTags(message, {
+      SelectedEventName: ({ value }) => filter({ name: value || undefined }),
+      SelectedCountry: ({ value }) => filter({ country: value || undefined }),
+      SelectedDevice: ({ value }) => filter({ device: value || undefined }),
+      SelectedBrowser: ({ value }) => filter({ browser: value || undefined }),
+      SelectedOs: ({ value }) => filter({ os: value || undefined }),
+      UpdatedPathFilter: ({ value }) => filter({ path: value || undefined }),
+      UpdatedPersonFilter: ({ value }) => filter({ person: value || undefined }),
+      UpdatedPropFilter: ({ value }) => filter({ prop: value || undefined }),
       ClickedClearFilters: () =>
-        $.evolve({ name: "", country: "", device: "", browser: "", os: "", path: "", person: "", prop: "", limit: pageSize }),
+        filter({
+          name: undefined,
+          country: undefined,
+          device: undefined,
+          browser: undefined,
+          os: undefined,
+          path: undefined,
+          person: undefined,
+          prop: undefined
+        }),
       ClickedLoadMore: () => $.evolve({ limit: (limit) => Math.min(limit + pageSize, maxRows) }),
-      ClickedEventBadge: ({ name }) => $.evolve({ name, limit: pageSize }),
-      ClickedPersonLink: ({ userId }) => $.evolve({ person: userId, limit: pageSize }),
-      ClickedCountryLink: ({ code }) => $.evolve({ country: code, limit: pageSize }),
+      ClickedEventBadge: ({ name }) => filter({ name }),
+      ClickedPersonLink: ({ userId }) => filter({ person: userId }),
+      ClickedCountryLink: ({ code }) => filter({ country: code }),
       ClickedRow: ({ id }) => $.evolve({ expanded: (expanded) => (expanded === id ? null : id) })
-    }),
+    })
+  },
   view: (h, model) => {
+    const filters = shown(h.props.route.search)
     const facets = Option.getOrUndefined(AsyncResult.value(h.queries.facets))
     const page = AsyncResult.value(h.queries.page)
     const total = Option.match(page, { onNone: () => "", onSome: (p) => `${formatCount(p.total)} ${p.total === 1 ? "event" : "events"}` })
     return Panel(h, { icon: "list", title: "Events", aside: total, bodyClass: "overflow-hidden p-0" }).children(
-      Toolbar(h, model, facets),
+      Toolbar(h, filters, facets),
       AsyncResult.isFailure(h.queries.page)
         ? h.p.class("px-4 py-10 text-center text-bad").children("Couldn't load events.")
         : Option.match(page, {
           onNone: () => h.p.class("px-4 py-10 text-center text-ink-2").children("Loading events…"),
           onSome: (p) =>
             p.rows.length === 0
-              ? Empty(h, activeFilters(model) > 0)
+              ? Empty(h, activeFilters(filters) > 0)
               : h.div.class(h.queries.page.waiting && "opacity-70 transition-opacity").children(
                 Table(h, p, model),
                 Footer(h, p)

@@ -1,4 +1,4 @@
-import { Command, Component, UiSchema, type View } from "@effect/ui"
+import { Command, Component, Router, UiSchema, type View as UiView } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Dialog, Input, Tabs, ToggleGroup, Tooltip } from "@effect/ui-kit"
 import { Effect, Layer, Match, Schema } from "effect"
@@ -10,16 +10,11 @@ import { Live } from "./pages/Live.ts"
 import { Overview } from "./pages/Overview.ts"
 import { People } from "./pages/People.ts"
 import { ApiClient, AuthTag, GetToken, ListSites, SitesTag } from "./queries.ts"
+import { DashboardRoute, View } from "./routes.ts"
 import { cls, Icon, Logo, rangeInfo, ranges } from "./ui.ts"
 
-export const Tab = Schema.Literals(["overview", "live", "events", "people"])
-export type Tab = typeof Tab.Type
-
-// Keeps the open view in the address bar, so a reload or a link lands on it.
-const WriteTabHash = Command.make("WriteTabHash", { args: { tab: Tab } }, ({ tab }) =>
-  Effect.sync(() => history.replaceState(null, "", tab === "overview" ? location.pathname : `#${tab}`)).pipe(
-    Effect.as(Component.noop)
-  ))
+// The App navigates; the new route comes back through its Router subscription.
+const Navigation = Router.navigable(DashboardRoute)
 
 // The dialogs the top bar opens.
 const DialogName = Schema.Literals(["setup", "addSite", "settings"])
@@ -34,8 +29,9 @@ export const AppMessage = UiSchema.TaggedEnum({
   Copied: { id: Schema.String },
   ForgotCopied: { id: Schema.String },
   RequestedCloseTip: { id: Schema.String },
+  ChangedRoute: { route: DashboardRoute },
   ClickedRange: { range: Range },
-  ClickedTab: { tab: Tab },
+  ClickedView: { view: View },
   RequestedEventOverview: { name: Schema.String },
   RequestedPersonPeople: { userId: Schema.String },
   UpdatedDraftId: { value: Schema.String },
@@ -149,22 +145,16 @@ export class SignOut extends Command.Service<SignOut>()("smolstat/SignOut", {
 }
 
 const isSiteId = Schema.is(SiteId)
-const isTab = Schema.is(Tab)
+const isView = Schema.is(View)
 const isRange = Schema.is(Range)
 
 const AppDef = Html.component({
   name: "App",
-  // The view to open first, read from the address bar by the entry module.
-  props: Schema.Struct({ initialTab: Tab }),
+  // The route at mount; every later one arrives as ChangedRoute. The site,
+  // the range, the view and each view's own choices are in it.
+  props: Schema.Struct({ route: DashboardRoute }),
   model: Schema.Struct({
-    site: Schema.NullOr(Schema.String),
-    range: Range,
-    tab: Tab,
-    // Filters a click elsewhere hands to the events view, and a counter that
-    // re-keys it so the new filters apply.
-    seedName: Schema.String,
-    seedPerson: Schema.String,
-    seed: Schema.Number,
+    route: DashboardRoute,
     // The open dialog, and the icon button whose tooltip shows.
     dialog: Schema.NullOr(DialogName),
     tip: Schema.NullOr(Schema.String),
@@ -192,21 +182,37 @@ type H = Html.H<AppMessage>
 // A button with a kit part applied, ready for another.
 type Button = ReturnType<H["button"]["attr"]>
 
-const tabs: ReadonlyArray<readonly [Tab, string, string]> = [
-  ["overview", "Overview", "chart"],
-  ["live", "Live", "globe"],
-  ["events", "Events", "list"],
-  ["people", "People", "users"]
+const tabs: ReadonlyArray<readonly [View, string, string]> = [
+  ["Overview", "Overview", "chart"],
+  ["Live", "Live", "globe"],
+  ["Events", "Events", "list"],
+  ["People", "People", "users"]
 ]
 
-const titles = { overview: "Overview", live: "Live", events: "Events", people: "People" } satisfies Record<Tab, string>
+// What a view keeps when you move to another: the site and the range.
+const carried = (route: DashboardRoute) =>
+  route._tag === "NotFound" ? { range: "7d" as const } : { site: route.search.site, range: route.search.range }
 
-const subtitle = (tab: Tab, domain: string, range: Range) =>
-  tab === "overview"
+// The tab a route shows; an unknown path is under Overview.
+const viewOf = (route: DashboardRoute): View => (route._tag === "NotFound" ? "Overview" : route._tag)
+
+const open = (view: View, search: { readonly site?: string | undefined; readonly range: Range }) =>
+  Command.asNoop(
+    view === "Overview"
+      ? Navigation.Overview.push({ search })
+      : view === "Live"
+      ? Navigation.Live.push({ search })
+      : view === "Events"
+      ? Navigation.Events.push({ search })
+      : Navigation.People.push({ search })
+  )
+
+const subtitle = (view: View, domain: string, range: Range) =>
+  view === "Overview"
     ? `Visitors and events for ${domain} over ${rangeInfo(range).phrase}`
-    : tab === "live"
+    : view === "Live"
     ? `Who is on ${domain} right now, as it happens`
-    : tab === "events"
+    : view === "Events"
     ? `Every event from ${domain} over ${rangeInfo(range).phrase}, newest first`
     : `People you identified on ${domain}`
 
@@ -266,7 +272,7 @@ const TopBarDialog = (
   h: H,
   model: Model,
   options: TopBarDialogOptions,
-  body: () => ReadonlyArray<View.Input<AppMessage>>
+  body: () => ReadonlyArray<UiView.Input<AppMessage>>
 ) =>
   Dialog(h, {
     key: options.name,
@@ -497,7 +503,7 @@ const TopBar = (
   selected: Site,
   token: string,
   busy: Busy,
-  views: View.Input<AppMessage>
+  views: UiView.Input<AppMessage>
 ) =>
   h.nav.class("flex flex-wrap items-center gap-3").children(
     views,
@@ -543,16 +549,16 @@ const SignOutButton = (h: H, model: Model, className?: string) =>
     className: className ?? false
   })
 
-const PageHead = (h: H, model: Model, selected: Site) =>
+const PageHead = (h: H, view: View, range: Range, selected: Site) =>
   h.header.class("flex flex-wrap items-end justify-between gap-4").children(
     h.div.children(
-      h.h1.class("text-[30px] leading-tight font-semibold tracking-tight").children(titles[model.tab]),
-      h.p.class("mt-1.5 text-[17px] text-ink-2").children(subtitle(model.tab, selected.domain, model.range))
+      h.h1.class("text-[30px] leading-tight font-semibold tracking-tight").children(view),
+      h.p.class("mt-1.5 text-[17px] text-ink-2").children(subtitle(view, selected.domain, range))
     ),
-    model.tab !== "people" && model.tab !== "live" &&
+    (view === "Overview" || view === "Events") &&
       ToggleGroup(h, {
         key: "range",
-        props: { value: [model.range], items: ranges.map(([range]) => ({ value: range })) },
+        props: { value: [range], items: ranges.map(([range]) => ({ value: range })) },
         // Pressing the pressed range asks for none; the range stays.
         onEmit: ({ value }) => {
           const range = value[0]
@@ -560,9 +566,9 @@ const PageHead = (h: H, model: Model, selected: Site) =>
         },
         view: (toggleGroup) =>
           toggleGroup.root(h.div.class(cls.segmentedGroup).attr("aria-label", "Time range")).children(
-            ...ranges.map(([range, info]) =>
+            ...ranges.map(([value, info]) =>
               toggleGroup
-                .item({ element: h.button.attr("type", "button").class(cls.segment(model.range === range)), value: range })
+                .item({ element: h.button.attr("type", "button").class(cls.segment(range === value)), value })
                 .children(Icon(h, info.icon, "size-4"), info.label)
             )
           )
@@ -579,29 +585,26 @@ const FirstSite = (h: H, model: Model, saving: boolean) =>
     h.div.class("rounded-xl border border-line bg-surface p-5 shadow-card").children(SiteForm(h, model, saving, false))
   )
 
-const Page = (h: H, model: Model, site: Site) => {
-  switch (model.tab) {
-    case "overview":
-      return Overview(h, {
-        key: site.id,
-        props: { site: site.id, domain: site.domain, range: model.range },
+// Each view is keyed by its path and site: a new site starts it over, a new
+// search updates it in place, so its queries keep their last results.
+const Page = (h: H, route: DashboardRoute, site: Site) =>
+  DashboardRoute.match(route, {
+    Overview: (route) =>
+      Overview(h, {
+        key: `/:${site.id}`,
+        props: { route, site: site.id, domain: site.domain },
         onEmit: { RequestedEvent: ({ name }) => AppMessage.RequestedEventOverview({ name }) }
-      })
-    case "live":
-      return Live(h, { key: site.id, props: { site: site.id, domain: site.domain } })
-    case "events":
-      return Events(h, {
-        key: `${site.id}:${model.seed}`,
-        props: { site: site.id, range: model.range, initialName: model.seedName, initialPerson: model.seedPerson }
-      })
-    case "people":
-      return People(h, {
-        key: site.id,
-        props: { site: site.id },
+      }),
+    Live: () => Live(h, { key: `/live:${site.id}`, props: { site: site.id, domain: site.domain } }),
+    Events: (route) => Events(h, { key: `/events:${site.id}`, props: { route, site: site.id } }),
+    People: (route) =>
+      People(h, {
+        key: `/people:${site.id}`,
+        props: { route, site: site.id },
         onEmit: { RequestedPerson: ({ userId }) => AppMessage.RequestedPersonPeople({ userId }) }
-      })
-  }
-}
+      }),
+    NotFound: () => h.p.class("text-ink-2").children("There's no such page.")
+  })
 
 const closedForms = {
   formError: null,
@@ -613,12 +616,7 @@ const closedForms = {
 
 export const AppNoDeps = AppDef.make({
   init: ({ props }) => ({
-    site: null,
-    range: "7d",
-    tab: props.initialTab,
-    seedName: "",
-    seedPerson: "",
-    seed: 0,
+    route: props.route,
     dialog: null,
     tip: null,
     copied: null,
@@ -628,7 +626,10 @@ export const AppNoDeps = AppDef.make({
   }),
   update: ($, message) =>
     Match.valueTags(message, {
-      PickedSite: ({ id }) => $.evolve({ site: id, seedName: "", seedPerson: "", ...closedForms }),
+      ChangedRoute: ({ route }) => $.evolve({ route }),
+      // Another site starts the view over: its filters were for the last one.
+      PickedSite: ({ id }) =>
+        $.evolve(closedForms).run(open(viewOf($.model.route), { site: id, range: carried($.model.route).range })),
       RequestedOpenDialog: ({ dialog }) => $.evolve({ dialog, tip: null, ...closedForms }),
       RequestedCloseDialog: ({ dialog }) =>
         $.model.dialog === dialog ? $.evolve({ dialog: null, ...closedForms }) : $.evolve({}),
@@ -637,15 +638,16 @@ export const AppNoDeps = AppDef.make({
       ClickedCopy: ({ id, text }) => $.run(CopyText.make({ id, text })),
       Copied: ({ id }) => $.evolve({ copied: id }).run(ForgetCopied.make({ id })),
       ForgotCopied: ({ id }) => ($.model.copied === id ? $.evolve({ copied: null }) : $.evolve({})),
-      ClickedRange: ({ range }) => $.evolve({ range }),
-      ClickedTab: ({ tab }) =>
-        (tab === "events" && $.model.tab !== "events"
-          ? $.evolve({ tab, seedName: "", seedPerson: "", seed: (n) => n + 1 })
-          : $.evolve({ tab })).run(WriteTabHash.make({ tab })),
-      RequestedEventOverview: ({ name }) =>
-        $.evolve({ tab: "events", seedName: name, seedPerson: "", seed: (n) => n + 1 }).run(WriteTabHash.make({ tab: "events" })),
+      ClickedRange: ({ range }) => {
+        const route = $.model.route
+        return route._tag === "Overview" || route._tag === "Events"
+          ? $.run(Command.asNoop(Router.patchSearch(DashboardRoute, route, { range })))
+          : $.evolve({})
+      },
+      ClickedView: ({ view }) => (view === viewOf($.model.route) ? $.evolve({}) : $.run(open(view, carried($.model.route)))),
+      RequestedEventOverview: ({ name }) => $.run(Command.asNoop(Navigation.Events.push({ search: { ...carried($.model.route), name } }))),
       RequestedPersonPeople: ({ userId }) =>
-        $.evolve({ tab: "events", seedName: "", seedPerson: userId, seed: (n) => n + 1 }).run(WriteTabHash.make({ tab: "events" })),
+        $.run(Command.asNoop(Navigation.Events.push({ search: { ...carried($.model.route), person: userId } }))),
       UpdatedDraftId: ({ value }) => $.evolve({ draftId: value.trim().toLowerCase() }),
       UpdatedDraftDomain: ({ value }) => $.evolve({ draftDomain: value }),
       SubmittedSiteForm: () =>
@@ -655,7 +657,9 @@ export const AppNoDeps = AppDef.make({
           ? $.evolve({ formError: "Enter the domain the site runs on" })
           : $.evolve({ formError: null }).run(CreateSite.make({ site: { id: $.model.draftId, domain: $.model.draftDomain } })),
       SucceededCreateSite: ({ site }) =>
-        $.evolve({ site: site.id, tab: "overview", dialog: null, draftId: "", draftDomain: "", ...closedForms }),
+        $.evolve({ dialog: null, draftId: "", draftDomain: "", ...closedForms }).run(
+          open("Overview", { site: site.id, range: carried($.model.route).range })
+        ),
       FailedCreateSite: ({ reason }) => $.evolve({ formError: reason }),
       UpdatedEditDomain: ({ value }) => $.evolve({ editDomain: value }),
       SubmittedEditForm: ({ id }) =>
@@ -673,11 +677,13 @@ export const AppNoDeps = AppDef.make({
           ? $.evolve({ deleteError: null }).run(DeleteSite.make({ id }))
           : $.evolve({}),
       // The site list reloads; with no site picked the first one shows.
-      SucceededDeleteSite: () => $.evolve({ site: null, dialog: null, ...closedForms }),
+      SucceededDeleteSite: () =>
+        $.evolve({ dialog: null, ...closedForms }).run(open(viewOf($.model.route), { range: carried($.model.route).range })),
       FailedDeleteSite: ({ reason }) => $.evolve({ deleteError: reason }),
       ClickedSignOut: () => $.run(SignOut.make({})),
       SignedOut: () => $.evolve({})
     }),
+  subscriptions: ({ model }) => [Router.subscription(DashboardRoute, model.route, (route) => AppMessage.ChangedRoute({ route }))],
   view: (h, model) => {
     const busy: Busy = {
       saving: h.isRunning(CreateSite),
@@ -689,7 +695,9 @@ export const AppNoDeps = AppDef.make({
       onInitial: () => shell.children(h.p.class("text-ink-2").children("Loading…")),
       onFailure: () => shell.children(h.p.class("text-bad").children("Couldn't reach the server.")),
       onSuccess: ({ value: sites }) => {
-        const selected = sites.find((site) => site.id === model.site) ?? sites[0]
+        const { site, range } = carried(model.route)
+        const view = viewOf(model.route)
+        const selected = sites.find((s) => s.id === site) ?? sites[0]
         if (selected === undefined) {
           return shell.children(
             h.nav.class("flex items-center gap-3").children(Brand(h), SignOutButton(h, model, "ml-auto")),
@@ -704,8 +712,8 @@ export const AppNoDeps = AppDef.make({
         // The views are tabs: the list sits in the top bar, the page is the panel.
         return Tabs(h, {
           key: "views",
-          props: { value: model.tab, tabs: tabs.map(([tab]) => ({ value: tab })) },
-          onEmit: { Selected: ({ value }) => (isTab(value) ? AppMessage.ClickedTab({ tab: value }) : undefined) },
+          props: { value: view, tabs: tabs.map(([tab]) => ({ value: tab })) },
+          onEmit: { Selected: ({ value }) => (isView(value) ? AppMessage.ClickedView({ view: value }) : undefined) },
           view: (viewTabs) =>
             viewTabs.root(shell).children(
               TopBar(
@@ -718,14 +726,14 @@ export const AppNoDeps = AppDef.make({
                 viewTabs.list(h.div.class(cls.segmentedGroup).attr("aria-label", "Views")).children(
                   ...tabs.map(([tab, label, icon]) =>
                     viewTabs
-                      .tab({ element: h.button.attr("type", "button").class(cls.segment(model.tab === tab)), value: tab })
+                      .tab({ element: h.button.attr("type", "button").class(cls.segment(view === tab)), value: tab })
                       .children(Icon(h, icon, "size-4"), label)
                   )
                 )
               ),
-              PageHead(h, model, selected),
-              viewTabs.panel({ element: h.div.class("grid min-w-0 gap-[22px] outline-none"), value: model.tab })?.children(
-                Page(h, model, selected)
+              PageHead(h, view, range, selected),
+              viewTabs.panel({ element: h.div.class("grid min-w-0 gap-[22px] outline-none"), value: view })?.children(
+                Page(h, model.route, selected)
               )
             )
         })

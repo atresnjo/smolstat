@@ -1,9 +1,10 @@
-import { Component, UiSchema } from "@effect/ui"
+import { Command, Component, Router, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Match, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { type Dimension, type Point, Range, type Row, type Stats } from "../../shared/Api.ts"
 import { GetStats } from "../queries.ts"
+import { DashboardRoute, PagesTab, PlacesTab, SourcesTab, TechTab } from "../routes.ts"
 import {
   countryName,
   EmptyNote,
@@ -16,10 +17,7 @@ import {
   rangeInfo
 } from "../ui.ts"
 
-const PagesTab = Schema.Literals(["pages", "entryPages", "exitPages"])
-const SourcesTab = Schema.Literals(["referrers", "utmSources", "utmMediums", "utmCampaigns"])
-const PlacesTab = Schema.Literals(["countries", "languages"])
-const TechTab = Schema.Literals(["browsers", "os", "devices"])
+const OverviewRoute = DashboardRoute.subset(["Overview"])
 
 export const OverviewMessage = UiSchema.TaggedEnum({
   PickedPagesTab: { tab: PagesTab },
@@ -37,17 +35,13 @@ export const OverviewEvents = UiSchema.TaggedEnum({
 
 const OverviewDef = Html.component({
   name: "Overview",
-  props: Schema.Struct({ site: Schema.String, domain: Schema.String, range: Range }),
-  model: Schema.Struct({
-    pagesTab: PagesTab,
-    sourcesTab: SourcesTab,
-    placesTab: PlacesTab,
-    techTab: TechTab
-  }),
+  // The range and each panel's tab are in the route: the URL is their only copy.
+  props: Schema.Struct({ route: OverviewRoute, site: Schema.String, domain: Schema.String }),
+  model: Schema.Struct({}),
   message: OverviewMessage,
   events: OverviewEvents,
   queries: {
-    stats: { query: GetStats, args: ({ props }) => ({ site: props.site, range: props.range }) }
+    stats: { query: GetStats, args: ({ props }) => ({ site: props.site, range: props.route.search.range }) }
   }
 })
 
@@ -276,17 +270,18 @@ const sourcesTabs: ReadonlyArray<readonly [typeof SourcesTab.Type, string]> = [
 const placesTabs: ReadonlyArray<readonly [typeof PlacesTab.Type, string]> = [["countries", "Countries"], ["languages", "Languages"]]
 const techTabs: ReadonlyArray<readonly [typeof TechTab.Type, string]> = [["browsers", "Browsers"], ["os", "OS"], ["devices", "Devices"]]
 
-const StatsView = (h: H, stats: Stats, model: typeof OverviewDef.model.Type, props: typeof OverviewDef.props.Type) => {
+const StatsView = (h: H, stats: Stats, props: typeof OverviewDef.props.Type) => {
   const { totals, previous, breakdowns } = stats
+  const { range, pages, sources, places, tech } = props.route.search
   const list = (dimension: Dimension) => breakdowns[dimension]
   return h.div.class("grid gap-[22px]").children(
-    HeroCard(h, stats, props.range),
-    Summary(h, stats, props.range, props.domain),
+    HeroCard(h, stats, range),
+    Summary(h, stats, range, props.domain),
     h.div.class("grid grid-cols-2 gap-4 lg:grid-cols-4").children(
-      StatTile(h, "eye", "Pageviews", formatCount(totals.pageviews), changeCaption(totals.pageviews, previous.pageviews, props.range)),
-      StatTile(h, "clock", "Visit length", formatDuration(totals.duration), changeCaption(totals.duration, previous.duration, props.range, "secs")),
-      StatTile(h, "log-out", "Bounce rate", `${totals.bounceRate}%`, changeCaption(totals.bounceRate, previous.bounceRate, props.range, "pts")),
-      StatTile(h, "zap", "Custom events", formatCount(totals.events), changeCaption(totals.events, previous.events, props.range))
+      StatTile(h, "eye", "Pageviews", formatCount(totals.pageviews), changeCaption(totals.pageviews, previous.pageviews, range)),
+      StatTile(h, "clock", "Visit length", formatDuration(totals.duration), changeCaption(totals.duration, previous.duration, range, "secs")),
+      StatTile(h, "log-out", "Bounce rate", `${totals.bounceRate}%`, changeCaption(totals.bounceRate, previous.bounceRate, range, "pts")),
+      StatTile(h, "zap", "Custom events", formatCount(totals.events), changeCaption(totals.events, previous.events, range))
     ),
     h.div.class("grid gap-4 lg:grid-cols-2").children(
       Panel(h, { icon: "zap", title: "Events", aside: "Visitors", bodyClass: "p-2.5" }).children(
@@ -296,27 +291,27 @@ const StatsView = (h: H, stats: Stats, model: typeof OverviewDef.model.Type, pro
         icon: "file",
         title: "Pages",
         tabs: pagesTabs,
-        active: model.pagesTab,
+        active: pages,
         onTab: (tab) => OverviewMessage.PickedPagesTab({ tab }),
-        rows: list(model.pagesTab)
+        rows: list(pages)
       }),
       BreakdownPanel(h, {
         icon: "link",
         title: "Sources",
         tabs: sourcesTabs,
-        active: model.sourcesTab,
+        active: sources,
         onTab: (tab) => OverviewMessage.PickedSourcesTab({ tab }),
-        rows: list(model.sourcesTab)
+        rows: list(sources)
       }),
       BreakdownPanel(h, {
         icon: "globe",
         title: "Locations",
         tabs: placesTabs,
-        active: model.placesTab,
+        active: places,
         onTab: (tab) => OverviewMessage.PickedPlacesTab({ tab }),
-        rows: list(model.placesTab),
+        rows: list(places),
         label: (row) =>
-          model.placesTab === "countries"
+          places === "countries"
             ? row.name === "Unknown" ? ["🌐  Unknown"] : [`${flag(row.name)}  ${countryName(row.name)}`]
             : [languageName(row.name)]
       }),
@@ -324,9 +319,9 @@ const StatsView = (h: H, stats: Stats, model: typeof OverviewDef.model.Type, pro
         icon: "monitor",
         title: "Devices",
         tabs: techTabs,
-        active: model.techTab,
+        active: tech,
         onTab: (tab) => OverviewMessage.PickedTechTab({ tab }),
-        rows: list(model.techTab),
+        rows: list(tech),
         // The fifth panel: it takes the whole last row.
         frameClass: "lg:col-span-2"
       })
@@ -335,20 +330,24 @@ const StatsView = (h: H, stats: Stats, model: typeof OverviewDef.model.Type, pro
 }
 
 export const OverviewNoDeps = OverviewDef.make({
-  init: () => ({ pagesTab: "pages", sourcesTab: "referrers", placesTab: "countries", techTab: "browsers" }),
-  update: ($, message) =>
-    Match.valueTags(message, {
-      PickedPagesTab: ({ tab }) => $.evolve({ pagesTab: tab }),
-      PickedSourcesTab: ({ tab }) => $.evolve({ sourcesTab: tab }),
-      PickedPlacesTab: ({ tab }) => $.evolve({ placesTab: tab }),
-      PickedTechTab: ({ tab }) => $.evolve({ techTab: tab }),
+  init: () => ({}),
+  // The new route comes back as props, through the App.
+  update: ($, message) => {
+    const patch = (search: Router.SearchPatch<typeof $.props.route>) =>
+      $.run(Command.asNoop(Router.patchSearch(DashboardRoute, $.props.route, search)))
+    return Match.valueTags(message, {
+      PickedPagesTab: ({ tab }) => patch({ pages: tab }),
+      PickedSourcesTab: ({ tab }) => patch({ sources: tab }),
+      PickedPlacesTab: ({ tab }) => patch({ places: tab }),
+      PickedTechTab: ({ tab }) => patch({ tech: tab }),
       ClickedEvent: ({ name }) => $.emit(OverviewEvents.RequestedEvent({ name }))
-    }),
-  view: (h, model) =>
+    })
+  },
+  view: (h) =>
     AsyncResult.match(h.queries.stats, {
       onInitial: () => h.p.class("text-ink-2").children("Loading stats…"),
       onFailure: () => h.p.class("text-bad").children("Couldn't load stats for this site."),
-      onSuccess: ({ value }) => StatsView(h, value, model, h.props)
+      onSuccess: ({ value }) => StatsView(h, value, h.props)
     })
 })
 
