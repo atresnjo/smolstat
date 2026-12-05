@@ -506,7 +506,6 @@ const TopBar = (
   views: UiView.Input<AppMessage>
 ) =>
   h.nav.class("flex flex-wrap items-center gap-3").children(
-    Brand(h),
     views,
     h.div.class("ml-auto flex items-center gap-2").children(
       Dropdown(h, {
