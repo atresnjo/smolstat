@@ -73,6 +73,21 @@ On first start the log prints a setup token. Open the dashboard, enter it and pi
 | `GEOIP_PATH` | `./data/dbip-country-lite.mmdb` |
 | `SETUP_TOKEN` | random, printed to the log |
 
+## Checks
+
+`bun run ci` runs every check, the same script GitHub runs on each pull request and before each release:
+
+1. lint (oxlint with the anti-slop rules)
+2. type check (tsc)
+3. `bun test`
+4. build the binary
+5. generated files are committed: assets, migrations, the globe data, and no schema change without its migration
+6. smoke test: starts `dist/smolstat` on a fresh database and goes through setup, ingest, the live stream, stats, events, people and MCP
+
+`bun run ci --skip smoke,test` leaves steps out.
+
+On GitHub the checks also compile and smoke-test the binaries for Linux x64/arm64 and macOS arm64 on their own runners, cross-compile macOS x64, and smoke-test the Docker image. A `v*` tag runs all of that first, then publishes the image to GHCR and the tested binaries, with checksums, to a GitHub release.
+
 ## Track
 
 Add a site in the dashboard, then:

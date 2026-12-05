@@ -1,0 +1,89 @@
+# Every check, in one place. CI runs it on pull requests and main, and a
+# release runs it before it publishes anything, so both pass the same gate.
+name: Checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Lint, types, tests, build, generated files, smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ runner.arch }}-
+      - run: bun install --frozen-lockfile
+      # The same script as `bun run ci` on your machine.
+      - run: bun run ci
+
+  binaries:
+    name: Binary ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-latest, smoke: true }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, smoke: true }
+          - { target: darwin-arm64, runner: macos-latest, smoke: true }
+          # Cross-compiled: no Intel Mac runs it here.
+          - { target: darwin-x64, runner: ubuntu-latest, smoke: false }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ runner.arch }}-
+      - run: bun install --frozen-lockfile
+      - name: Compile
+        run: bun scripts/compile.ts ${{ matrix.target }}
+      - name: Smoke test
+        if: matrix.smoke
+        run: bun scripts/smoke.ts dist/smolstat-${{ matrix.target }}
+      # A release publishes these files, the ones tested here.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smolstat-${{ matrix.target }}
+          path: dist/smolstat-${{ matrix.target }}
+          retention-days: 7
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: smolstat:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      # The image as it ships: distroless, JIT off, the GeoIP database inside.
+      - name: Smoke test the image
+        env:
+          SETUP_TOKEN: smoke-token-for-the-ci-image-only
+        run: |
+          docker run -d --name smolstat -p 3000:3000 -e SETUP_TOKEN smolstat:ci
+          bun scripts/smoke.ts --url http://127.0.0.1:3000
+      - name: Container log
+        if: always()
+        run: docker logs smolstat || true
