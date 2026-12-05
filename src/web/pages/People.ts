@@ -1,10 +1,11 @@
-import { Component, UiSchema } from "@effect/ui"
+import { Command, Component, Router, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Input } from "@effect/ui-kit"
 import { Match, Option, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import type { PeoplePage, Person } from "../../shared/Api.ts"
 import { GetPeople } from "../queries.ts"
+import { DashboardRoute } from "../routes.ts"
 import { cls, countryName, flag, formatCount, fullTime, Icon, Panel, timeAgo } from "../ui.ts"
 import { Avatar } from "./Events.ts"
 
@@ -22,17 +23,20 @@ export const PeopleEvents = UiSchema.TaggedEnum({
 
 const pageSize = 50
 
+const PeopleRoute = DashboardRoute.subset(["People"])
+
 const PeopleDef = Html.component({
   name: "People",
-  props: Schema.Struct({ site: Schema.String }),
-  model: Schema.Struct({ q: Schema.String, limit: Schema.Number }),
+  // The search is in the route: the URL is its only copy.
+  props: Schema.Struct({ route: PeopleRoute, site: Schema.String }),
+  model: Schema.Struct({ limit: Schema.Number }),
   message: PeopleMessage,
   events: PeopleEvents,
   queries: {
     page: {
       query: GetPeople,
       debounce: "250 millis",
-      args: ({ props, model }) => ({ site: props.site, q: model.q.trim(), limit: model.limit })
+      args: ({ props, model }) => ({ site: props.site, q: (props.route.search.q ?? "").trim(), limit: model.limit })
     }
   }
 })
@@ -148,23 +152,28 @@ const Empty = (h: H, searching: boolean) =>
   )
 
 export const PeopleNoDeps = PeopleDef.make({
-  init: () => ({ q: "", limit: pageSize }),
+  init: () => ({ limit: pageSize }),
   update: ($, message) =>
     Match.valueTags(message, {
-      UpdatedSearch: ({ value }) => $.evolve({ q: value, limit: pageSize }),
+      // The new route comes back as props, through the App.
+      UpdatedSearch: ({ value }) =>
+        $.evolve({ limit: pageSize }).run(
+          Command.asNoop(Router.patchSearch(DashboardRoute, $.props.route, { q: value || undefined }))
+        ),
       ClickedLoadMore: () => $.evolve({ limit: (limit) => Math.min(limit + pageSize, 500) }),
       ClickedPerson: ({ userId }) => $.emit(PeopleEvents.RequestedPerson({ userId }))
     }),
-  view: (h, model) => {
+  view: (h) => {
+    const q = h.props.route.search.q ?? ""
     const page = AsyncResult.value(h.queries.page)
     const total = Option.match(page, { onNone: () => "", onSome: (p) => `${formatCount(p.total)} ${p.total === 1 ? "person" : "people"}` })
     return Panel(h, { icon: "users", title: "People", aside: total, bodyClass: "overflow-hidden p-0" }).children(
-      Search(h, model.q),
+      Search(h, q),
       Option.match(page, {
         onNone: () => h.p.class("px-4 py-10 text-center text-ink-2").children("Loading people…"),
         onSome: (p) =>
           p.rows.length === 0
-            ? Empty(h, model.q.trim() !== "")
+            ? Empty(h, q.trim() !== "")
             : h.div.children(
               Table(h, p),
               h.div.class("flex items-center justify-between border-t border-line px-4 py-3 text-sm text-ink-2").children(

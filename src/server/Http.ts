@@ -3,6 +3,7 @@ import { HttpEffect, HttpRouter, HttpServerRequest, HttpServerResponse } from "e
 import { HttpApiBuilder } from "effect/http-api"
 import { Api, IncomingEvent } from "../shared/Api.ts"
 import { Analytics } from "./Analytics.ts"
+import { viewPaths } from "../shared/views.ts"
 import { assets } from "./assets.gen.ts"
 import { Auth, sessionDays } from "./Auth.ts"
 import { GeoIp } from "./GeoIp.ts"
@@ -162,16 +163,14 @@ const AssetRoutes = HttpRouter.use(Effect.fnUntraced(function* (router) {
     const cacheControl = path === "/" || path === "/script.js"
       ? "public, max-age=300"
       : "public, max-age=31536000, immutable"
-    yield* router.add(
-      "GET",
-      path,
-      HttpServerResponse.text(asset.body, {
-        contentType: asset.type,
-        headers: path === "/script.js"
-          ? { "cache-control": cacheControl, "access-control-allow-origin": "*" }
-          : { "cache-control": cacheControl }
-      })
-    )
+    const response = HttpServerResponse.text(asset.body, {
+      contentType: asset.type,
+      headers: path === "/script.js"
+        ? { "cache-control": cacheControl, "access-control-allow-origin": "*" }
+        : { "cache-control": cacheControl }
+    })
+    // The dashboard is one page: every view's path answers with it.
+    for (const at of path === "/" ? viewPaths : [path]) yield* router.add("GET", at, response)
   }
   yield* router.add("GET", "/health", HttpServerResponse.text("ok"))
 }))
@@ -205,7 +204,8 @@ const publicPaths = new Set([
   "/api/auth/setup",
   "/api/auth/login",
   "/api/auth/logout",
-  ...assets.map((asset) => asset.path)
+  ...assets.map((asset) => asset.path),
+  ...viewPaths
 ])
 
 // Everything else, the API and /mcp, takes the admin's session cookie or the

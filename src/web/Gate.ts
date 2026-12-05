@@ -6,7 +6,8 @@ import { Input } from "@effect/ui-kit"
 import { Effect, Layer, Match, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Password } from "../shared/Api.ts"
-import { App, Tab } from "./App.ts"
+import { App } from "./App.ts"
+import { DashboardRoute } from "./routes.ts"
 import { ApiClient, AuthTag, GetAuth } from "./queries.ts"
 import { cls, Logo } from "./ui.ts"
 
@@ -82,7 +83,8 @@ const isPassword = Schema.is(Password)
 
 const GateDef = Html.component({
   name: "Gate",
-  props: Schema.Struct({ initialTab: Tab }),
+  // The route at load, which the App takes over once signed in.
+  props: Schema.Struct({ route: DashboardRoute }),
   model: Schema.Struct({
     token: Schema.String,
     password: Schema.String,
@@ -259,7 +261,7 @@ export const GateNoDeps = GateDef.make({
           ? SetupForm(h, model, h.isRunning(SetUp))
           : state === "signedOut"
           ? SignInForm(h, model, h.isRunning(SignIn))
-          : App(h, { key: "app", props: { initialTab: h.props.initialTab } })
+          : App(h, { key: "app", props: { route: h.props.route } })
     })
 })
 
