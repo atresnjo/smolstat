@@ -1,0 +1,556 @@
+// Every site at once: a card per site with its visitors, trend, revenue and
+// who is on it now, and the server's Stripe connection, which feeds every
+// site's revenue and decides which site each charge belongs to.
+import { Command, Component, UiSchema, type View as UiView } from "@effect/ui"
+import { Html } from "@effect/ui/html"
+import { Dialog, Input } from "@effect/ui-kit"
+import { Effect, Layer, Match, Schema } from "effect"
+import { AsyncResult } from "effect/reactivity"
+import type { Money, Range, SiteSummary, StripeStatus } from "../../shared/Api.ts"
+import { formatMoney } from "../../shared/money.ts"
+import { Dropdown } from "../Dropdown.ts"
+import { ApiClient, GetStripe, GetSummary, RevenueTag, StripeTag } from "../queries.ts"
+import { DashboardRoute } from "../routes.ts"
+import {
+  amountIn,
+  changeTone,
+  cls,
+  EmptyNote,
+  formatCount,
+  formatRevenue,
+  Icon,
+  Panel,
+  percentChange,
+  rangeInfo,
+  timeAgo
+} from "../ui.ts"
+
+const SitesRoute = DashboardRoute.subset(["Sites"])
+
+export const AllSitesMessage = UiSchema.TaggedEnum({
+  ClickedSite: { id: Schema.String },
+  RequestedOpenConnect: {},
+  RequestedCloseConnect: {},
+  UpdatedKey: { value: Schema.String },
+  SubmittedKey: {},
+  SucceededConnect: {},
+  FailedConnect: { reason: Schema.String },
+  // Every route, with the one just picked changed.
+  PickedRoutes: { routes: Schema.Array(Schema.Struct({ product: Schema.String, site: Schema.NullOr(Schema.String) })), fallback: Schema.NullOr(Schema.String) },
+  ClickedSync: {},
+  ClickedDisconnect: {},
+  // A command finished; the queries it invalidated bring the news.
+  Finished: {}
+})
+type AllSitesMessage = typeof AllSitesMessage.Type
+
+// Asks the app to open a site's overview.
+export const AllSitesEvents = UiSchema.TaggedEnum({
+  RequestedSite: { id: Schema.String }
+})
+
+const StripeRouteArg = Schema.Struct({ product: Schema.String, site: Schema.NullOr(Schema.String) })
+
+export class ConnectStripe extends Command.Service<ConnectStripe>()("smolstat/ConnectStripe", {
+  args: { key: Schema.String },
+  success: AllSitesMessage,
+  invalidates: () => [StripeTag, RevenueTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return ({ key }) =>
+        client.stripe.connect({ payload: { key } }).pipe(
+          Effect.match({
+            onSuccess: () => AllSitesMessage.SucceededConnect(),
+            onFailure: (error) =>
+              AllSitesMessage.FailedConnect({
+                reason: error._tag === "StripeConnectFailed" ? error.message : "The key couldn't be checked. Try again."
+              })
+          })
+        )
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
+export class SaveStripeRoutes extends Command.Service<SaveStripeRoutes>()("smolstat/SaveStripeRoutes", {
+  args: { routes: Schema.Array(StripeRouteArg), fallback: Schema.NullOr(Schema.String) },
+  success: AllSitesMessage,
+  invalidates: () => [StripeTag, RevenueTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return ({ routes, fallback }) =>
+        client.stripe.routes({ payload: { routes, fallback } }).pipe(Effect.ignore, Effect.as(AllSitesMessage.Finished()))
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
+export class SyncStripe extends Command.Service<SyncStripe>()("smolstat/SyncStripe", {
+  args: {},
+  success: AllSitesMessage,
+  invalidates: () => [StripeTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return () => client.stripe.sync().pipe(Effect.ignore, Effect.as(AllSitesMessage.Finished()))
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
+export class DisconnectStripe extends Command.Service<DisconnectStripe>()("smolstat/DisconnectStripe", {
+  args: {},
+  success: AllSitesMessage,
+  invalidates: () => [StripeTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return () => client.stripe.disconnect().pipe(Effect.ignore, Effect.as(AllSitesMessage.Finished()))
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
+const AllSitesDef = Html.component({
+  name: "AllSites",
+  props: Schema.Struct({ route: SitesRoute }),
+  model: Schema.Struct({
+    connectOpen: Schema.Boolean,
+    key: Schema.String,
+    connectError: Schema.NullOr(Schema.String),
+    // Disconnecting takes a second click.
+    confirmDisconnect: Schema.Boolean
+  }),
+  message: AllSitesMessage,
+  events: AllSitesEvents,
+  queries: {
+    summary: { query: GetSummary, args: ({ props }) => ({ range: props.route.search.range }) },
+    stripe: { query: GetStripe, args: () => ({}) }
+  }
+})
+
+type H = Html.H<AllSitesMessage>
+type Model = typeof AllSitesDef.model.Type
+
+// Dropdown values that aren't site ids, which can't hold a colon.
+const auto = ":auto"
+const unrouted = ":none"
+
+// Totals across sites. Revenue adds up per currency.
+const sumMoney = (lists: ReadonlyArray<ReadonlyArray<Money>>): Array<Money> => {
+  const byCurrency = new Map<string, { amount: number; seen: number }>()
+  for (const list of lists) {
+    for (const money of list) {
+      const before = byCurrency.get(money.currency)
+      byCurrency.set(money.currency, { amount: (before?.amount ?? 0) + money.amount, seen: (before?.seen ?? 0) + 1 })
+    }
+  }
+  return [...byCurrency].sort((a, b) => b[1].seen - a[1].seen).map(([currency, { amount }]) => ({ currency, amount }))
+}
+
+const ChangePill = (h: H, current: number, previous: number) => {
+  const change = percentChange(current, previous)
+  return h.span
+    .class("inline-flex h-[22px] items-center rounded-full px-2 text-[12px] font-semibold tabular-nums", changeTone[change.direction].pill)
+    .children(change.short)
+}
+
+const LiveDot = (h: H, live: number) =>
+  live > 0 &&
+  h.span.class("inline-flex items-center gap-1.5 text-[13px] font-medium text-good").children(
+    h.span.class("relative flex size-2").children(
+      h.span.class("absolute inline-flex size-full animate-ping rounded-full bg-good opacity-60 motion-reduce:hidden"),
+      h.span.class("relative inline-flex size-2 rounded-full bg-good")
+    ),
+    `${formatCount(live)} live`
+  )
+
+const Sparkline = (h: H, summary: SiteSummary) => {
+  const max = Math.max(1, ...summary.series.map((point) => point.visitors))
+  return h.div.class("flex h-12 items-end gap-[2px]").attr("aria-hidden", "true").children(
+    ...summary.series.map((point) =>
+      h.div
+        .key(point.bucket)
+        .class("min-h-[2px] flex-1 rounded-t-[3px] rounded-b-[1px]", point.visitors === 0 ? "bg-mark-empty" : "bg-mark")
+        .style({ height: `${(point.visitors / max) * 100}%` })
+    )
+  )
+}
+
+const SiteCard = (h: H, summary: SiteSummary) => {
+  const { totals, previous } = summary
+  const main = summary.revenue[0] ?? summary.previousRevenue[0]
+  const CardStat = (label: string, value: string, extra?: ReturnType<typeof ChangePill>) =>
+    h.div.class("grid min-w-0 gap-0.5").children(
+      h.span.class("text-[12.5px] text-ink-3").children(label),
+      h.span.class("flex items-center gap-1.5 truncate text-[15px] font-semibold tabular-nums").children(value, extra)
+    )
+  return h.button
+    .key(summary.id)
+    .attr("type", "button")
+    .attr("aria-label", `Open ${summary.domain}`)
+    .class(
+      "grid min-w-0 cursor-pointer grid-rows-[auto_1fr] rounded-2xl border border-line bg-frame px-[5px] pb-[5px] text-left transition-colors hover:border-ink-3/50"
+    )
+    .on("click", AllSitesMessage.ClickedSite({ id: summary.id }))
+    .children(
+      h.header.class("flex min-h-11 items-center gap-2 px-3 py-2").children(
+        h.span.class("truncate text-[15px] font-medium text-ink").children(summary.domain),
+        h.span.class("ml-auto flex-none").children(LiveDot(h, summary.live))
+      ),
+      h.div.class("grid gap-3 rounded-xl border border-line bg-surface p-4 shadow-card").children(
+        h.div.class("flex items-end justify-between gap-3").children(
+          h.div.class("grid gap-0.5").children(
+            h.div.class("flex items-center gap-2").children(
+              h.strong.class("text-[28px] leading-none font-semibold tracking-tight tabular-nums").children(formatCount(totals.visitors)),
+              ChangePill(h, totals.visitors, previous.visitors)
+            ),
+            h.span.class("text-[13px] text-ink-2").children("visitors")
+          )
+        ),
+        Sparkline(h, summary),
+        h.div.class("grid grid-cols-3 gap-3 border-t border-line pt-3").children(
+          CardStat("Pageviews", formatCount(totals.pageviews)),
+          CardStat("Bounce", `${totals.bounceRate}%`),
+          CardStat(
+            "Revenue",
+            main === undefined ? "–" : formatMoney(amountIn(summary.revenue, main.currency), main.currency, true),
+            main === undefined ? undefined : ChangePill(h, amountIn(summary.revenue, main.currency), amountIn(summary.previousRevenue, main.currency))
+          )
+        )
+      )
+    )
+}
+
+const Totals = (h: H, summaries: ReadonlyArray<SiteSummary>, range: Range) => {
+  const sum = (pick: (s: SiteSummary) => number) => summaries.reduce((n, s) => n + pick(s), 0)
+  const revenue = sumMoney(summaries.map((s) => s.revenue))
+  const previousRevenue = sumMoney(summaries.map((s) => s.previousRevenue))
+  const main = revenue[0]
+  const Stat = (label: string, value: string, pill?: ReturnType<typeof ChangePill> | false) =>
+    h.div.class("grid min-w-0 gap-1 border-line sm:border-l sm:px-5 sm:first:border-l-0 sm:first:pl-0").children(
+      h.span.class("text-sm text-ink-2").children(label),
+      h.span.class("flex items-center gap-2").children(
+        h.strong.class("truncate text-[24px] leading-tight font-semibold tracking-tight tabular-nums").children(value),
+        pill
+      )
+    )
+  return Panel(h, {
+    icon: "grid",
+    title: `${summaries.length} ${summaries.length === 1 ? "site" : "sites"}`,
+    aside: `Over ${rangeInfo(range).phrase}`,
+    bodyClass: "grid gap-4 px-5 py-4 sm:grid-cols-4 sm:gap-0"
+  }).children(
+    Stat("Visitors", formatCount(sum((s) => s.totals.visitors)), ChangePill(h, sum((s) => s.totals.visitors), sum((s) => s.previous.visitors))),
+    Stat("Pageviews", formatCount(sum((s) => s.totals.pageviews)), ChangePill(h, sum((s) => s.totals.pageviews), sum((s) => s.previous.pageviews))),
+    Stat(
+      "Revenue",
+      formatRevenue(revenue, true),
+      main !== undefined && ChangePill(h, main.amount, amountIn(previousRevenue, main.currency))
+    ),
+    Stat("Live now", formatCount(sum((s) => s.live)))
+  )
+}
+
+// Stripe
+
+const StripeMark = (h: H, size = "size-5 text-[12px]") =>
+  h.span.class("grid flex-none place-items-center rounded-[5px] bg-[#635bff] font-bold text-white", size).attr("aria-hidden", "true").children("S")
+
+const permissions = ["Charges: Read", "Invoices: Read", "Checkout Sessions: Read", "Products: Read", "Webhook Endpoints: Write"]
+
+const ConnectSteps = (h: H, model: Model, connecting: boolean) => {
+  const Step = (n: string, done: boolean, title: string, ...body: ReadonlyArray<UiView.Input<AllSitesMessage>>) =>
+    h.div.class("grid grid-cols-[28px_minmax(0,1fr)] items-start gap-3").children(
+      h.span
+        .class("grid size-[26px] place-items-center rounded-full text-[13px] font-semibold", done ? "bg-good-soft text-good" : "bg-flat-soft text-ink-2")
+        .children(done ? Icon(h, "check", "size-3.5") : n),
+      h.div.class("grid min-w-0 gap-1.5").children(h.div.class("font-medium").children(title), ...body)
+    )
+  const typed = model.key.trim() !== ""
+  return h.form
+    .class("grid gap-4")
+    .attr("aria-label", "Connect Stripe")
+    .on("submit", AllSitesMessage.SubmittedKey())
+    .children(
+      Step(
+        "1",
+        typed,
+        "Create a restricted key in Stripe",
+        h.p.class("text-[14px] text-ink-2").children("Name it smolstat and give it these permissions, the rest None:"),
+        h.div.class("flex flex-wrap gap-1.5").children(
+          ...permissions.map((p) => h.span.key(p).class("rounded-md border border-line bg-frame px-1.5 py-px font-mono text-[12px] text-ink-2").children(p))
+        ),
+        h.div.class("flex flex-wrap gap-2 pt-1").children(
+          h.a
+            .attr("href", "https://dashboard.stripe.com/apikeys")
+            .attr("target", "_blank")
+            .attr("rel", "noreferrer")
+            .class(cls.button, "h-9 text-[14px]")
+            .children(StripeMark(h, "size-4 text-[10px]"), "Open API keys", Icon(h, "external-link", "size-3.5")),
+          h.a
+            .attr("href", "https://dashboard.stripe.com/test/apikeys")
+            .attr("target", "_blank")
+            .attr("rel", "noreferrer")
+            .class(cls.button, "h-9 text-[14px] text-ink-2")
+            .children("Test mode", Icon(h, "external-link", "size-3.5"))
+        )
+      ),
+      Step(
+        "2",
+        false,
+        "Paste it here",
+        Input(h, { props: { value: model.key }, onUpdate: ({ value }) => AllSitesMessage.UpdatedKey({ value }) })
+          .class(cls.input, "font-mono text-[13.5px]")
+          .attrs({ name: "key", autocomplete: "off", spellcheck: "false", placeholder: "rk_live_…", "aria-label": "Stripe restricted key" }),
+        model.connectError !== null && h.p.class("text-sm text-bad").attr("role", "alert").children(model.connectError)
+      ),
+      h.ul.class("grid gap-2 border-t border-line pt-4 text-[14px] text-ink-2").children(
+        ...[
+          "Adds a webhook, so new payments show up in seconds (when Stripe can reach this server over https)",
+          "Imports the last 90 days of charges, then checks for new ones every 15 minutes",
+          "Sends each charge to a site by its site metadata, its product, or the checkout's domain",
+          "Links each payment to a person: userId metadata or client_reference_id, else their email"
+        ].map((text) =>
+          h.li.key(text).class("flex gap-2.5").children(h.span.class("flex pt-0.5 text-good").children(Icon(h, "check", "size-3.5")), text)
+        )
+      ),
+      h.div.class("flex flex-wrap items-center gap-2").children(
+        h.button.attr("type", "submit").class(cls.primary).disabled(connecting || !typed).children(connecting ? "Connecting…" : "Connect"),
+        h.button.attr("type", "button").class(cls.button).on("click", AllSitesMessage.RequestedCloseConnect()).children("Cancel"),
+        h.span.class("ml-auto text-[12.5px] text-ink-3").children("The key stays on this server.")
+      )
+    )
+}
+
+// The connect button and the dialog it opens.
+const ConnectDialog = (h: H, model: Model, connecting: boolean, label: string) =>
+  Dialog(h, {
+    key: "connect",
+    props: { open: model.connectOpen },
+    onEmit: {
+      RequestedOpen: () => AllSitesMessage.RequestedOpenConnect(),
+      RequestedClose: () => AllSitesMessage.RequestedCloseConnect(),
+      Settled: () => undefined
+    },
+    view: (dialog) =>
+      h.span.class("contents").children(
+        dialog.trigger(h.button.attr("type", "button").class(cls.primary)).children(StripeMark(h), label),
+        dialog.portal(h.div)?.children(
+          dialog.backdrop(
+            h.div.class(
+              "fixed inset-0 bg-black/40 transition-opacity duration-150 data-[ending-style]:opacity-0 data-[starting-style]:opacity-0"
+            )
+          ),
+          dialog.viewport(h.div.class("fixed inset-0 grid place-items-center overflow-y-auto p-4")).children(
+            dialog.popup(
+              h.div.class(
+                "grid w-[min(calc(100vw-2rem),540px)] grid-cols-[minmax(0,1fr)] grid-rows-[auto_1fr] rounded-2xl border border-line bg-frame px-[5px] pb-[5px] text-ink shadow-[0_24px_60px_-12px_rgb(0_0_0/0.3)] outline-none transition-[opacity,scale] duration-150 ease-out data-[ending-style]:scale-[0.97] data-[ending-style]:opacity-0 data-[starting-style]:scale-[0.97] data-[starting-style]:opacity-0"
+              )
+            ).children(
+              h.header.class("flex min-h-11 items-center gap-2.5 px-3 py-2 text-ink-3").children(
+                StripeMark(h),
+                dialog.title(h.h2.class("text-[15px] font-normal text-ink-2")).children("Connect Stripe"),
+                dialog.close(
+                  h.button
+                    .attr("type", "button")
+                    .attr("aria-label", "Close")
+                    .class("ml-auto grid size-7 cursor-pointer place-items-center rounded-md text-ink-3 transition-colors hover:text-ink")
+                ).children(Icon(h, "x"))
+              ),
+              h.div.class("rounded-xl border border-line bg-surface p-5 shadow-card").children(ConnectSteps(h, model, connecting))
+            )
+          )
+        )
+      )
+  })
+
+const NotConnected = (h: H, model: Model, connecting: boolean) =>
+  Panel(h, { icon: "wallet", title: "Revenue", bodyClass: "flex flex-wrap items-center gap-4 px-5 py-4" }).children(
+    h.div.class("grid min-w-0 flex-1 gap-1").children(
+      h.p.class("font-medium").children("See what each app makes, and who pays"),
+      h.p.class("text-[14px] text-ink-2").children(
+        "Connect Stripe once: one read-only key covers every site. Other providers can post to ",
+        h.code.class("font-mono text-[13px]").children("/api/payments/:site"),
+        " or call ",
+        h.code.class("font-mono text-[13px]").children("smolstat.payment()"),
+        "."
+      )
+    ),
+    ConnectDialog(h, model, connecting, "Connect Stripe")
+  )
+
+const siteItems = (summaries: ReadonlyArray<SiteSummary>) => summaries.map((s) => ({ value: s.id, label: s.domain }))
+
+const RoutesTable = (h: H, stripe: StripeStatus, summaries: ReadonlyArray<SiteSummary>) => {
+  const th = "border-b border-line px-4 py-2.5 text-left text-xs font-medium tracking-wide text-ink-3 uppercase"
+  const td = "border-b border-line/70 px-4 py-2.5 align-middle"
+  const sites = siteItems(summaries)
+  const current = stripe.routes.map((route) => ({ product: route.product, site: route.site }))
+  const pickRoute = (product: string, value: string) =>
+    AllSitesMessage.PickedRoutes({
+      routes: current.map((route) => (route.product === product ? { product, site: value === auto ? null : value } : route)),
+      fallback: stripe.fallback
+    })
+  return h.div.class("overflow-x-auto").children(
+    h.table.class("w-full min-w-[640px] border-separate border-spacing-0 text-[14px]").children(
+      h.thead.children(
+        h.tr.children(
+          h.th.class(th).children("Charges from"),
+          h.th.class(th, "w-[16rem]").children("Go to site"),
+          h.th.class(th, "w-[10rem] text-right").children("Last 30 days")
+        )
+      ),
+      h.tbody.children(
+        ...stripe.routes.map((route) =>
+          h.tr.key(route.product).children(
+            h.td.class(td).children(
+              h.div.class("truncate font-medium").children(route.name),
+              h.div.class("truncate font-mono text-[12px] text-ink-3").children(route.product)
+            ),
+            h.td.class(td).children(
+              Dropdown(h, {
+                key: `route:${route.product}`,
+                props: {
+                  label: `Site for ${route.name}`,
+                  value: route.site ?? auto,
+                  items: [{ value: auto, label: "Auto: metadata or domain" }, ...sites],
+                  variant: "field"
+                },
+                onEmit: { Picked: ({ value }) => pickRoute(route.product, value) }
+              })
+            ),
+            h.td.class(td, "text-right tabular-nums").children(
+              h.div.class("font-medium").children(formatRevenue(route.revenue)),
+              h.div.class("text-[12.5px] text-ink-3").children(`${formatCount(route.payments)} ${route.payments === 1 ? "charge" : "charges"}`)
+            )
+          )
+        ),
+        h.tr.key(":rest").class(stripe.unrouted.payments > 0 ? "bg-bad-soft/40" : "").children(
+          h.td.class(td, "border-b-0").children(
+            h.div.class("font-medium").children("Everything else"),
+            h.div.class("text-[12.5px]", stripe.unrouted.payments > 0 ? "text-bad" : "text-ink-3").children(
+              stripe.unrouted.payments > 0
+                ? `${formatCount(stripe.unrouted.payments)} ${stripe.unrouted.payments === 1 ? "charge" : "charges"} not on any site yet`
+                : "Charges nothing above sends anywhere"
+            )
+          ),
+          h.td.class(td, "border-b-0").children(
+            Dropdown(h, {
+              key: "route:fallback",
+              props: {
+                label: "Site for everything else",
+                value: stripe.fallback ?? unrouted,
+                items: [{ value: unrouted, label: "Keep unrouted" }, ...sites],
+                variant: "field"
+              },
+              onEmit: { Picked: ({ value }) => AllSitesMessage.PickedRoutes({ routes: current, fallback: value === unrouted ? null : value }) }
+            })
+          ),
+          h.td.class(td, "border-b-0 text-right font-medium tabular-nums").children(formatRevenue(stripe.unrouted.revenue))
+        )
+      )
+    )
+  )
+}
+
+const Connected = (h: H, model: Model, stripe: StripeStatus, summaries: ReadonlyArray<SiteSummary>, syncing: boolean) => {
+  const state = stripe.syncing
+    ? `Importing… ${formatCount(stripe.synced)} charges`
+    : stripe.lastSync === null
+    ? "Not synced yet"
+    : `Synced ${timeAgo(stripe.lastSync)}`
+  return h.section.class("grid min-w-0 grid-rows-[auto_1fr] rounded-2xl border border-line bg-frame px-[5px] pb-[5px]").children(
+    h.header.class("flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-ink-3").children(
+      StripeMark(h),
+      h.h2.class("text-[15px] font-normal text-ink-2").children(`Stripe · ${stripe.account ?? "connected"}`),
+      h.span.class("inline-flex items-center gap-1.5 text-[13px] font-medium text-good").children(
+        h.span.class("size-2 rounded-full bg-good"),
+        stripe.livemode ? "Connected" : "Connected · test mode"
+      ),
+      h.span.class("text-[13px]").children(state),
+      h.div.class("ml-auto flex items-center gap-2").children(
+        h.button
+          .attr("type", "button")
+          .class(cls.button, "h-8 text-[13.5px]")
+          .disabled(syncing || stripe.syncing)
+          .on("click", AllSitesMessage.ClickedSync())
+          .children(Icon(h, "refresh", "size-3.5"), "Sync now"),
+        h.button
+          .attr("type", "button")
+          .class(model.confirmDisconnect ? cls.danger : cls.button, "h-8 text-[13.5px]")
+          .on("click", AllSitesMessage.ClickedDisconnect())
+          .children(model.confirmDisconnect ? "Click again to disconnect" : "Disconnect")
+      )
+    ),
+    h.div.class("grid min-w-0 rounded-xl border border-line bg-surface shadow-card").children(
+      (stripe.error !== null || stripe.webhookError !== null) &&
+        h.p
+          .class("flex items-start gap-2 border-b border-line px-4 py-2.5 text-[13.5px]", stripe.error !== null ? "text-bad" : "text-ink-2")
+          .children(
+            h.span.class("flex pt-0.5").children(Icon(h, "info", "size-3.5")),
+            stripe.error !== null ? `The last sync failed: ${stripe.error}` : stripe.webhookError
+          ),
+      stripe.routes.length === 0 && stripe.unrouted.payments === 0
+        ? h.div.class("grid gap-1 px-4 py-6 text-center").children(
+          h.p.class("font-medium").children(stripe.syncing ? "Importing your charges…" : "No charges in the last 90 days"),
+          h.p.class("text-[14px] text-ink-2").children(
+            "Charges go to the site named by their site metadata, or the site whose domain the checkout ran on. Products show here to route by hand."
+          )
+        )
+        : RoutesTable(h, stripe, summaries)
+    )
+  )
+}
+
+export const AllSitesNoDeps = AllSitesDef.make({
+  init: () => ({ connectOpen: false, key: "", connectError: null, confirmDisconnect: false }),
+  update: ($, message) =>
+    Match.valueTags(message, {
+      ClickedSite: ({ id }) => $.emit(AllSitesEvents.RequestedSite({ id })),
+      RequestedOpenConnect: () => $.evolve({ connectOpen: true, connectError: null }),
+      RequestedCloseConnect: () => $.evolve({ connectOpen: false, key: "", connectError: null }),
+      UpdatedKey: ({ value }) => $.evolve({ key: value, connectError: null }),
+      SubmittedKey: () =>
+        $.model.key.trim() === ""
+          ? $.evolve({ connectError: "Paste the key first" })
+          : $.evolve({ connectError: null }).run(ConnectStripe.make({ key: $.model.key.trim() })),
+      SucceededConnect: () => $.evolve({ connectOpen: false, key: "", connectError: null }),
+      FailedConnect: ({ reason }) => $.evolve({ connectError: reason }),
+      PickedRoutes: ({ routes, fallback }) => $.run(SaveStripeRoutes.make({ routes, fallback })),
+      ClickedSync: () => $.run(SyncStripe.make({})),
+      ClickedDisconnect: () =>
+        $.model.confirmDisconnect ? $.evolve({ confirmDisconnect: false }).run(DisconnectStripe.make({})) : $.evolve({ confirmDisconnect: true }),
+      Finished: () => $.evolve({})
+    }),
+  view: (h, model) => {
+    const busy = { connecting: h.isRunning(ConnectStripe), syncing: h.isRunning(SyncStripe) }
+    return AsyncResult.match(h.queries.summary, {
+      onInitial: () => h.p.class("text-ink-2").children("Loading sites…"),
+      onFailure: () => h.p.class("text-bad").children("Couldn't load the sites."),
+      onSuccess: ({ value }) => {
+        const sorted = [...value].sort((a, b) => b.totals.visitors - a.totals.visitors || a.domain.localeCompare(b.domain))
+        return h.div.class("grid gap-[22px]").children(
+          Totals(h, sorted, h.props.route.search.range),
+          sorted.length === 0
+            ? EmptyNote(h, "No sites yet")
+            : h.div.class("grid gap-4 sm:grid-cols-2 lg:grid-cols-3").children(...sorted.map((summary) => SiteCard(h, summary))),
+          AsyncResult.match(h.queries.stripe, {
+            onInitial: () => null,
+            onFailure: () => null,
+            onSuccess: ({ value: stripe }) =>
+              stripe.connected ? Connected(h, model, stripe, sorted, busy.syncing) : NotConnected(h, model, busy.connecting)
+          })
+        )
+      }
+    })
+  }
+})
+
+export const AllSites = AllSitesNoDeps.pipe(
+  Component.provide(
+    Layer.mergeAll(GetSummary.layer, GetStripe.layer, ConnectStripe.layer, SaveStripeRoutes.layer, SyncStripe.layer, DisconnectStripe.layer)
+  )
+)

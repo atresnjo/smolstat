@@ -168,6 +168,32 @@ try {
         events.total === 2 && people.total === 1
     }, "the batch writer to flush"))
 
+  await step("payments, revenue and the all-sites summary", async () => {
+    const paid = await api("/api/payments/smoke", {
+      method: "POST",
+      body: JSON.stringify({ id: "order-1", amount: 49.5, currency: "usd", email: "A@B.C" })
+    })
+    expectStatus(paid, 200, "record payment")
+    expectStatus(await api("/api/payments/smoke", { method: "POST", body: JSON.stringify({ amount: 1, currency: "ZZZ" }) }), 400, "unknown currency")
+    const revenue = await (await api("/api/revenue/smoke?range=24h")).json()
+    if (revenue.totals[0]?.amount !== 49.5 || revenue.topCustomers[0]?.userId !== "user-1") {
+      throw new Error(`unexpected revenue ${JSON.stringify(revenue)}`)
+    }
+    const person = await (await api("/api/people/smoke/user-1")).json()
+    if (person.revenue[0]?.amount !== 49.5) throw new Error(`the payment isn't on the person: ${JSON.stringify(person)}`)
+    const summary = await (await api("/api/summary?range=24h")).json()
+    if (summary[0]?.id !== "smoke" || summary[0]?.totals.pageviews !== 1 || summary[0]?.revenue[0]?.amount !== 49.5) {
+      throw new Error(`unexpected summary ${JSON.stringify(summary)}`)
+    }
+  })
+
+  await step("Stripe starts disconnected and its webhook refuses unsigned calls", async () => {
+    const status = await (await api("/api/stripe")).json()
+    if (status.connected !== false) throw new Error("Stripe is connected on a fresh server")
+    expectStatus(await fetch(`${base}/api/stripe`), 401, "/api/stripe signed out")
+    expectStatus(await fetch(`${base}/api/stripe/webhook`, { method: "POST", body: "{}" }), 404, "webhook while disconnected")
+  })
+
   await step("MCP answers with the API token", async () => {
     const { token } = await (await api("/api/auth/token")).json()
     const response = await fetch(`${base}/mcp`, {

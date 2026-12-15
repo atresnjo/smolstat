@@ -4,7 +4,7 @@
 
 Small self-hosted analytics. One binary, SQLite, no cookies.
 
-Tracks pageviews, custom events, visits, referrers, UTM tags, countries, devices and identified users. Has a dashboard with a live globe of who is on your site, and an MCP server.
+Tracks pageviews, custom events, visits, referrers, UTM tags, countries, devices, identified users and what they pay. Has a dashboard with every site at a glance, a live globe of who is on your site, and an MCP server.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/overview-dark.png">
@@ -72,6 +72,7 @@ On first start the log prints a setup token. Open the dashboard, enter it and pi
 | `DATABASE_PATH` | `./data/smolstat.db` |
 | `GEOIP_PATH` | `./data/dbip-country-lite.mmdb` |
 | `SETUP_TOKEN` | random, printed to the log |
+| `PUBLIC_URL` | the address the dashboard is opened at; where Stripe's webhook points |
 
 ## Checks
 
@@ -82,7 +83,7 @@ On first start the log prints a setup token. Open the dashboard, enter it and pi
 3. `bun test`
 4. build the binary
 5. generated files are committed: assets, migrations, the globe data, and no schema change without its migration
-6. smoke test: starts `dist/smolstat` on a fresh database and goes through setup, ingest, the live stream, stats, events, people and MCP
+6. smoke test: starts `dist/smolstat` on a fresh database and goes through setup, ingest, the live stream, stats, events, people, payments, the all-sites summary, Stripe and MCP
 
 `bun run ci --skip smoke,test` leaves steps out.
 
@@ -111,6 +112,28 @@ const smolstat = createSmolstat({ host: "https://stats.example.com", site: "acme
 smolstat.track("purchase", { amount: 49 }, { url: "https://acme.com/billing", userId: user.id })
 ```
 
+## Revenue
+
+The All sites view shows each site's visitors, trend, revenue and live visitors, and the Stripe connection.
+
+**Stripe.** Click Connect Stripe and paste a restricted key with Charges, Invoices, Checkout Sessions and Products set to Read, and Webhook Endpoints to Write. smolstat imports the last 90 days of charges, adds a webhook when Stripe can reach it over https, and checks for new charges every 15 minutes either way. One key feeds every site. Each charge goes to:
+
+1. the site named by `site` in the charge's, subscription's or checkout's metadata,
+2. else the site its product is routed to (the table under All sites),
+3. else the site whose domain the checkout returned to,
+4. else the fallback site, or nowhere until a route takes it.
+
+A payment belongs to a person by `userId` metadata or the checkout's `client_reference_id`, else by email: the person whose `email` trait matches, also when they are identified later. Refunds are subtracted.
+
+**Anything else** (App Store, Paddle, invoices) goes through the API with the API token:
+
+```ts
+const smolstat = createSmolstat({ host: "https://stats.example.com", site: "acme", token: process.env.SMOLSTAT_TOKEN })
+await smolstat.payment({ id: order.id, amount: 49.99, currency: "USD", userId: user.id })
+```
+
+or `POST /api/payments/:site` with the same JSON. Sending an id again replaces the payment, so a refund is the same call with `refunded`.
+
 ## MCP
 
 ```json
@@ -118,6 +141,8 @@ smolstat.track("purchase", { amount: 49 }, { url: "https://acme.com/billing", us
 ```
 
 The token is in the dashboard under the info button.
+
+Tools: `get_sites_summary` (every site at once, with revenue), `list_sites`, `get_overview`, `get_breakdown`, `query_events`, `list_event_names`, `get_event_properties`, `get_funnel`, `find_people` and `get_person` (with what each person paid), `get_revenue`, `list_payments` and `get_stripe_status`.
 
 ## License
 

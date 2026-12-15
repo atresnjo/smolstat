@@ -3,6 +3,7 @@
 // copy: views read it from their route and write it with Router.patchSearch.
 //
 //   /?site=shop&range=30d&pages=entryPages     overview, its panels' tabs
+//   /sites?range=30d                            every site at once, and Stripe
 //   /live?site=shop                             who is on the site now
 //   /events?site=shop&name=signup&country=DE    events, filtered
 //   /people?site=shop&q=anna                    identified people, searched
@@ -40,6 +41,7 @@ export const DashboardRoute = Route.union({
       tech: defaulted(TechTab, "browsers")
     }
   }),
+  Sites: Route.make("/sites", { search: shared }),
   Live: Route.make("/live", { search: shared }),
   // A filter left out shows everything; prop is "key=value".
   Events: Route.make("/events", {
@@ -61,5 +63,5 @@ export const DashboardRoute = Route.union({
 export type DashboardRoute = typeof DashboardRoute.Type
 
 // The views, in the order the top bar lists them.
-export const View = Schema.Literals(["Overview", "Live", "Events", "People"])
+export const View = Schema.Literals(["Sites", "Overview", "Live", "Events", "People"])
 export type View = typeof View.Type

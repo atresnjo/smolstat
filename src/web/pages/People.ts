@@ -6,7 +6,7 @@ import { AsyncResult } from "effect/reactivity"
 import type { PeoplePage, Person } from "../../shared/Api.ts"
 import { GetPeople } from "../queries.ts"
 import { DashboardRoute } from "../routes.ts"
-import { cls, countryName, flag, formatCount, fullTime, Icon, Panel, timeAgo } from "../ui.ts"
+import { cls, countryName, flag, formatCount, formatRevenue, fullTime, Icon, Panel, timeAgo } from "../ui.ts"
 import { Avatar } from "./Events.ts"
 
 export const PeopleMessage = UiSchema.TaggedEnum({
@@ -77,7 +77,7 @@ const td = "px-4 py-3 align-middle"
 
 const Table = (h: H, page: PeoplePage) =>
   h.div.class("overflow-x-auto").children(
-    h.table.class("w-full min-w-[900px] table-fixed border-separate border-spacing-0 text-[14px]").children(
+    h.table.class("w-full min-w-[1000px] table-fixed border-separate border-spacing-0 text-[14px]").children(
       h.colgroup.children(
         h.col,
         h.col.class("w-[18rem]"),
@@ -85,7 +85,8 @@ const Table = (h: H, page: PeoplePage) =>
         h.col.class("w-[10rem]"),
         h.col.class("w-[7.5rem]"),
         h.col.class("w-[7.5rem]"),
-        h.col.class("w-[4.5rem]")
+        h.col.class("w-[4.5rem]"),
+        h.col.class("w-[7.5rem]")
       ),
       h.thead.children(
         h.tr.children(
@@ -95,7 +96,8 @@ const Table = (h: H, page: PeoplePage) =>
           h.th.class(th).children("Device"),
           h.th.class(th).children("First seen"),
           h.th.class(th).children("Last seen"),
-          h.th.class(th, "text-right").children("Events")
+          h.th.class(th, "text-right").children("Events"),
+          h.th.class(th, "text-right").children("Paid")
         )
       ),
       h.tbody.children(
@@ -125,7 +127,11 @@ const Table = (h: H, page: PeoplePage) =>
               ),
               h.td.class(td, "whitespace-nowrap text-ink-2").attr("title", fullTime(person.firstSeen)).children(timeAgo(person.firstSeen)),
               h.td.class(td, "whitespace-nowrap text-ink-2").attr("title", fullTime(person.lastSeen)).children(timeAgo(person.lastSeen)),
-              h.td.class(td, "text-right font-medium tabular-nums").children(formatCount(person.events))
+              h.td.class(td, "text-right font-medium tabular-nums").children(formatCount(person.events)),
+              h.td
+                .class(td, "truncate text-right font-medium tabular-nums", person.revenue.length === 0 && "text-ink-3")
+                .attr("title", formatRevenue(person.revenue))
+                .children(formatRevenue(person.revenue, true))
             )
         })
       )

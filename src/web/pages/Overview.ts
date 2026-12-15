@@ -1,19 +1,24 @@
 import { Command, Component, Router, UiSchema } from "@effect/ui"
 import { Html } from "@effect/ui/html"
-import { Match, Schema } from "effect"
+import { Layer, Match, Option, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import { type Dimension, type Point, Range, type Row, type Stats } from "../../shared/Api.ts"
-import { GetStats } from "../queries.ts"
+import { type Dimension, type Point, Range, type Revenue, type RevenuePoint, type Row, type Stats } from "../../shared/Api.ts"
+import { formatMoney } from "../../shared/money.ts"
+import { GetRevenue, GetStats } from "../queries.ts"
 import { DashboardRoute, PagesTab, PlacesTab, SourcesTab, TechTab } from "../routes.ts"
 import {
+  amountIn,
+  changeTone,
   countryName,
   EmptyNote,
   flag,
   formatCount,
   formatDuration,
+  formatRevenue,
   languageName,
   MiniTabs,
   Panel,
+  percentChange,
   rangeInfo
 } from "../ui.ts"
 
@@ -24,13 +29,15 @@ export const OverviewMessage = UiSchema.TaggedEnum({
   PickedSourcesTab: { tab: SourcesTab },
   PickedPlacesTab: { tab: PlacesTab },
   PickedTechTab: { tab: TechTab },
-  ClickedEvent: { name: Schema.String }
+  ClickedEvent: { name: Schema.String },
+  ClickedCustomer: { userId: Schema.String }
 })
 type OverviewMessage = typeof OverviewMessage.Type
 
 // Asks the app to open the events view filtered to one event.
 export const OverviewEvents = UiSchema.TaggedEnum({
-  RequestedEvent: { name: Schema.String }
+  RequestedEvent: { name: Schema.String },
+  RequestedPerson: { userId: Schema.String }
 })
 
 const OverviewDef = Html.component({
@@ -41,29 +48,12 @@ const OverviewDef = Html.component({
   message: OverviewMessage,
   events: OverviewEvents,
   queries: {
-    stats: { query: GetStats, args: ({ props }) => ({ site: props.site, range: props.route.search.range }) }
+    stats: { query: GetStats, args: ({ props }) => ({ site: props.site, range: props.route.search.range }) },
+    revenue: { query: GetRevenue, args: ({ props }) => ({ site: props.site, range: props.route.search.range }) }
   }
 })
 
 type H = Html.H<OverviewMessage>
-
-// Change since the previous period of the same length.
-
-type Direction = "up" | "down" | "flat"
-
-interface Change {
-  readonly short: string
-  readonly direction: Direction
-}
-
-const percentChange = (current: number, previous: number): Change => {
-  if (previous === 0) return current === 0 ? { short: "0%", direction: "flat" } : { short: "New", direction: "up" }
-  const pct = Math.round(((current - previous) / previous) * 100)
-  if (pct >= 1000) return { short: `${Math.round(current / previous)}×`, direction: "up" }
-  return pct === 0
-    ? { short: "0%", direction: "flat" }
-    : { short: `${pct > 0 ? "+" : "−"}${Math.abs(pct)}%`, direction: pct > 0 ? "up" : "down" }
-}
 
 const changeCaption = (current: number, previous: number, range: Range, kind: "pct" | "pts" | "secs" = "pct") => {
   const span = rangeInfo(range).label
@@ -142,11 +132,7 @@ const HeroCard = (h: H, stats: Stats, range: Range) => {
     : change.direction === "down"
     ? `down ${change.short.slice(1)} on the ${info.label} before`
     : `level with the ${info.label} before`
-  const tone = {
-    up: { pill: "bg-good-soft text-good", text: "text-good" },
-    down: { pill: "bg-bad-soft text-bad", text: "text-bad" },
-    flat: { pill: "bg-flat-soft text-ink-2", text: "text-ink-3" }
-  }[change.direction]
+  const tone = changeTone[change.direction]
 
   const FootStat = (label: string, value: string) =>
     h.div.class("grid min-w-0 gap-1 border-line sm:border-l sm:px-5 sm:first:border-l-0 sm:first:pl-0").children(
@@ -175,6 +161,82 @@ const HeroCard = (h: H, stats: Stats, range: Range) => {
       ),
       FootStat("Identified people", formatCount(stats.totals.people)),
       FootStat("Top source", topSource?.name ?? "Direct")
+    )
+  )
+}
+
+const RevenueChart = (h: H, series: ReadonlyArray<RevenuePoint>, currency: string, range: Range) => {
+  const max = Math.max(1, ...series.map((point) => point.amount))
+  return h.div
+    .class("flex h-24 items-end gap-[3px] bg-[linear-gradient(var(--color-grid)_1px,transparent_1px)] bg-size-[100%_25%]")
+    .attr("role", "img")
+    .attr("aria-label", `Revenue per ${rangeInfo(range).unit}`)
+    .children(
+      ...series.map((point, index) =>
+        h.div
+          .key(point.bucket)
+          .class(
+            "group relative flex h-full flex-1 items-end justify-center",
+            "after:pointer-events-none after:absolute after:bottom-[calc(100%+8px)] after:z-10 after:hidden after:rounded-md after:bg-ink after:px-2.5 after:py-1 after:text-xs after:whitespace-nowrap after:text-page after:content-[attr(data-tip)] hover:after:block",
+            index === 0 ? "after:left-0" : index === series.length - 1 ? "after:right-0" : "after:left-1/2 after:-translate-x-1/2"
+          )
+          .attr("data-tip", `${bucketLabel(point.bucket, range)} · ${formatMoney(point.amount, currency)}`)
+          .children(
+            h.div
+              .class("min-h-[3px] w-full max-w-9 rounded-t-[4px] rounded-b-[2px]", point.amount <= 0 ? "bg-mark-empty" : "bg-good")
+              .style({ height: `${(Math.max(point.amount, 0) / max) * 100}%` })
+          )
+      )
+    )
+}
+
+const RevenuePanel = (h: H, revenue: Revenue, range: Range) => {
+  const currency = revenue.currency ?? revenue.previous[0]?.currency ?? "USD"
+  const current = amountIn(revenue.totals, currency)
+  const change = percentChange(current, amountIn(revenue.previous, currency))
+  const others = revenue.totals.filter((money) => money.currency !== currency)
+  const FootStat = (label: string, value: string) =>
+    h.div.class("grid min-w-0 gap-1 border-line sm:border-l sm:px-5 sm:first:border-l-0 sm:first:pl-0").children(
+      h.span.class("text-sm text-ink-2").children(label),
+      h.strong.class("truncate text-[17px] font-semibold tabular-nums").children(value)
+    )
+  return h.div.class("grid items-start gap-4 lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]").children(
+    Panel(h, { icon: "wallet", title: "Revenue", aside: "Net of refunds", bodyClass: "grid gap-4 p-5" }).children(
+      h.div.class("grid gap-1").children(
+        h.div.class("flex flex-wrap items-center gap-3").children(
+          h.strong.class("text-[34px] leading-none font-semibold tracking-tight tabular-nums").children(formatMoney(current, currency)),
+          h.span
+            .class("inline-flex h-[26px] items-center rounded-full px-2.5 text-[13px] font-semibold tabular-nums", changeTone[change.direction].pill)
+            .children(change.short)
+        ),
+        h.span.class("text-sm text-ink-2").children(others.length === 0 ? `over ${rangeInfo(range).phrase}` : `plus ${formatRevenue(others)}`)
+      ),
+      RevenueChart(h, revenue.series, currency, range),
+      h.div.class("grid gap-3 border-t border-line pt-4 sm:grid-cols-3 sm:gap-0").children(
+        FootStat("Payments", formatCount(revenue.payments)),
+        FootStat("Paying people", formatCount(revenue.customers)),
+        FootStat("Refunded", formatRevenue(revenue.refunded))
+      )
+    ),
+    Panel(h, { icon: "users", title: "Top paying", aside: "This range", bodyClass: "p-2.5" }).children(
+      revenue.topCustomers.length === 0
+        ? EmptyNote(h, "No payments tied to people yet")
+        : h.ol.class("grid gap-[3px]").children(
+          ...revenue.topCustomers.slice(0, 6).map((customer) => {
+            const item = h.li
+              .key(`${customer.person}|${customer.currency}`)
+              .class("flex items-center justify-between gap-3 rounded-[7px] px-2.5 py-[6px]", customer.userId !== null && "cursor-pointer hover:bg-frame")
+              .attr("title", `${customer.payments} ${customer.payments === 1 ? "payment" : "payments"}`)
+            return (customer.userId === null ? item : item.on("click", OverviewMessage.ClickedCustomer({ userId: customer.userId }))).children(
+              h.span.class("min-w-0").children(
+                h.span.class("block truncate").children(customer.email ?? customer.person),
+                customer.userId !== null && customer.email !== null &&
+                  h.span.class("block truncate text-[12.5px] text-ink-3").children(customer.userId)
+              ),
+              h.span.class("font-medium tabular-nums").children(formatMoney(customer.amount, customer.currency))
+            )
+          })
+        )
     )
   )
 }
@@ -270,12 +332,17 @@ const sourcesTabs: ReadonlyArray<readonly [typeof SourcesTab.Type, string]> = [
 const placesTabs: ReadonlyArray<readonly [typeof PlacesTab.Type, string]> = [["countries", "Countries"], ["languages", "Languages"]]
 const techTabs: ReadonlyArray<readonly [typeof TechTab.Type, string]> = [["browsers", "Browsers"], ["os", "OS"], ["devices", "Devices"]]
 
-const StatsView = (h: H, stats: Stats, props: typeof OverviewDef.props.Type) => {
+const StatsView = (h: H, stats: Stats, revenue: Option.Option<Revenue>, props: typeof OverviewDef.props.Type) => {
   const { totals, previous, breakdowns } = stats
   const { range, pages, sources, places, tech } = props.route.search
   const list = (dimension: Dimension) => breakdowns[dimension]
   return h.div.class("grid gap-[22px]").children(
     HeroCard(h, stats, range),
+    // Shown once the site has taken money, in this range or the one before.
+    Option.match(revenue, {
+      onNone: () => null,
+      onSome: (r) => (r.payments > 0 || r.previous.length > 0 ? RevenuePanel(h, r, range) : null)
+    }),
     Summary(h, stats, range, props.domain),
     h.div.class("grid grid-cols-2 gap-4 lg:grid-cols-4").children(
       StatTile(h, "eye", "Pageviews", formatCount(totals.pageviews), changeCaption(totals.pageviews, previous.pageviews, range)),
@@ -340,15 +407,16 @@ export const OverviewNoDeps = OverviewDef.make({
       PickedSourcesTab: ({ tab }) => patch({ sources: tab }),
       PickedPlacesTab: ({ tab }) => patch({ places: tab }),
       PickedTechTab: ({ tab }) => patch({ tech: tab }),
-      ClickedEvent: ({ name }) => $.emit(OverviewEvents.RequestedEvent({ name }))
+      ClickedEvent: ({ name }) => $.emit(OverviewEvents.RequestedEvent({ name })),
+      ClickedCustomer: ({ userId }) => $.emit(OverviewEvents.RequestedPerson({ userId }))
     })
   },
   view: (h) =>
     AsyncResult.match(h.queries.stats, {
       onInitial: () => h.p.class("text-ink-2").children("Loading stats…"),
       onFailure: () => h.p.class("text-bad").children("Couldn't load stats for this site."),
-      onSuccess: ({ value }) => StatsView(h, value, h.props)
+      onSuccess: ({ value }) => StatsView(h, value, AsyncResult.value(h.queries.revenue), h.props)
     })
 })
 
-export const Overview = OverviewNoDeps.pipe(Component.provide(GetStats.layer))
+export const Overview = OverviewNoDeps.pipe(Component.provide(Layer.mergeAll(GetStats.layer, GetRevenue.layer)))

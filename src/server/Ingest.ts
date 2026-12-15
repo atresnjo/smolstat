@@ -2,7 +2,7 @@ import { and, desc, eq, gt, sql } from "drizzle-orm"
 import { type Cause, Context, Effect, Fiber, Layer, Queue, Schedule, Stream } from "effect"
 import type { IncomingEvent, Props } from "../shared/Api.ts"
 import { Db } from "./db/Db.ts"
-import { events, profiles, sessions, settings } from "./db/schema.ts"
+import { events, payments, profiles, sessions, settings } from "./db/schema.ts"
 import { GeoIp } from "./GeoIp.ts"
 import { Live } from "./Live.ts"
 import { Sites } from "./Sites.ts"
@@ -168,6 +168,17 @@ export class Ingest extends Context.Service<Ingest, {
                   browser = coalesce(excluded.browser, ${profiles.browser}),
                   os = coalesce(excluded.os, ${profiles.os}),
                   device = coalesce(excluded.device, ${profiles.device})`)
+              // Payments that came with only an email belong to whoever has it.
+              const emails = [...profileRows.values()].flatMap((p) => {
+                const email = p.traits["email"]
+                return email === undefined || email === "" ? [] : [{ siteId: p.siteId, userId: p.userId, email: String(email).trim().toLowerCase() }]
+              })
+              if (emails.length > 0) {
+                yield* tx.run(sql`
+                  update ${payments} set user_id = j.value->>'userId'
+                  from json_each(${JSON.stringify(emails)}) as j
+                  where ${payments.siteId} = j.value->>'siteId' and ${payments.userId} is null and ${payments.email} = j.value->>'email'`)
+              }
             }
           })
         ).pipe(

@@ -55,6 +55,8 @@ export class Live extends Context.Service<Live, {
   // Calls `send` with a JSON LiveSnapshot now and on every change, until the
   // returned function is called.
   readonly watch: (siteId: string, send: (frame: string) => void) => () => void
+  // How many visitors were active in the last few minutes.
+  readonly count: (siteId: string, now: number) => number
 }>()("smolstat/Live") {
   static readonly layer = Layer.effect(
     Live,
@@ -151,7 +153,15 @@ export class Live extends Context.Service<Live, {
         }
       }
 
-      return Live.of({ record, watch })
+      const count = (siteId: string, now: number) => {
+        const site = sites.get(siteId)
+        if (site === undefined) return 0
+        let n = 0
+        for (const presence of site.visitors.values()) if (now - presence.seen <= liveWindow) n++
+        return n
+      }
+
+      return Live.of({ record, watch, count })
     })
   )
 }

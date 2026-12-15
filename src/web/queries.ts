@@ -1,9 +1,27 @@
 import { Query } from "@effect/ui"
 import { Context, Effect, Layer, Option, Queue, Schema, Stream } from "effect"
 import { HttpApiClient } from "effect/http-api"
-import { Api, AuthState, EventFilters, EventPage, Facets, LiveSnapshot, PeoplePage, Range, Site, SiteNotFound, Stats } from "../shared/Api.ts"
+import {
+  Api,
+  AuthState,
+  EventFilters,
+  EventPage,
+  Facets,
+  LiveSnapshot,
+  PeoplePage,
+  Range,
+  Revenue,
+  Site,
+  SiteNotFound,
+  SiteSummary,
+  Stats,
+  StripeStatus
+} from "../shared/Api.ts"
 
 export const SitesTag = Query.Tag("sites")
+// Connecting Stripe, changing its routes and syncing invalidate these.
+export const StripeTag = Query.Tag("stripe")
+export const RevenueTag = Query.Tag("revenue")
 // Signing in, signing out and creating the account invalidate it.
 export const AuthTag = Query.Tag("auth")
 
@@ -84,6 +102,57 @@ export class GetStats extends Query.Service<GetStats>()("smolstat/GetStats", {
     Effect.gen(function* () {
       const client = yield* ApiClient
       return ({ site, range }) => siteErrors(client.stats.get({ params: { site }, query: { range } }))
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
+// Every site at once, for the all-sites view.
+export class GetSummary extends Query.Service<GetSummary>()("smolstat/GetSummary", {
+  args: { range: Range },
+  success: Schema.Array(SiteSummary),
+  error: Schema.Never,
+  staleTime: "30 seconds",
+  refetchInterval: "60 seconds",
+  tags: [SitesTag, RevenueTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return ({ range }) => client.stats.summary({ query: { range } }).pipe(Effect.orDie)
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
+export class GetRevenue extends Query.Service<GetRevenue>()("smolstat/GetRevenue", {
+  args: { site: Schema.String, range: Range },
+  success: Revenue,
+  error: SiteNotFound,
+  staleTime: "30 seconds",
+  refetchInterval: "60 seconds",
+  tags: [RevenueTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return ({ site, range }) => siteErrors(client.revenue.get({ params: { site }, query: { range } }))
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
+// The Stripe connection. Polled while the all-sites view shows, so an
+// import's progress comes in.
+export class GetStripe extends Query.Service<GetStripe>()("smolstat/GetStripe", {
+  args: {},
+  success: StripeStatus,
+  error: Schema.Never,
+  staleTime: "3 seconds",
+  refetchInterval: "5 seconds",
+  tags: [StripeTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return () => client.stripe.status().pipe(Effect.orDie)
     })
   ).pipe(Layer.provide(ApiClient.layer))
 }

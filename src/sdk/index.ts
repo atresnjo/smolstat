@@ -8,6 +8,12 @@
 // From a server, pass the page URL and the user id:
 //
 //   smolstat.track("invoice_paid", { amount: 49 }, { url: "https://example.com/billing", userId: user.id })
+//
+// Record revenue from a server with the API token (Stripe can feed it
+// directly instead, see the dashboard's All sites view):
+//
+//   const smolstat = createSmolstat({ host, site: "acme", token: process.env.SMOLSTAT_TOKEN })
+//   await smolstat.payment({ id: order.id, amount: 49.99, currency: "USD", userId: user.id })
 
 export type Props = Readonly<Record<string, string | number | boolean>>
 
@@ -18,6 +24,25 @@ export interface SmolstatOptions {
   readonly site: string
   // Browser only: send a pageview now and on every client-side navigation.
   readonly autoPageviews?: boolean
+  // Server only: the API token, which payment() needs. Never ship it to a browser.
+  readonly token?: string
+}
+
+export interface PaymentInput {
+  // Your id for it, such as the order id. Sending the same id again replaces
+  // the payment, so retries are safe and a refund is the same call with `refunded`.
+  readonly id?: string
+  // In the major unit: 49.99 for $49.99.
+  readonly amount: number
+  // ISO 4217, such as "USD"
+  readonly currency: string
+  readonly refunded?: number
+  // Who paid: the id you pass to identify(), or their email.
+  readonly userId?: string
+  readonly email?: string
+  readonly description?: string
+  // Unix milliseconds; now when left out.
+  readonly ts?: number
 }
 
 export interface TrackOptions {
@@ -36,6 +61,8 @@ export interface Smolstat {
   readonly identify: (userId: string, traits?: Props, options?: Omit<TrackOptions, "userId">) => Promise<void>
   // Forgets the identified person, such as on sign-out.
   readonly reset: () => void
+  // Records a payment. Needs `token`; throws when the server refuses it.
+  readonly payment: (payment: PaymentInput) => Promise<void>
 }
 
 const inBrowser = "window" in globalThis && "document" in globalThis
@@ -107,6 +134,15 @@ export const createSmolstat = (options: SmolstatOptions): Smolstat => {
     reset: () => {
       userId = undefined
       stored.set(undefined)
+    },
+    payment: async (payment) => {
+      if (options.token === undefined) throw new Error("smolstat: pass `token` to record payments")
+      const response = await fetch(`${options.host.replace(/\/$/, "")}/api/payments/${encodeURIComponent(options.site)}`, {
+        method: "POST",
+        body: JSON.stringify(payment),
+        headers: { "content-type": "application/json", authorization: `Bearer ${options.token}` }
+      })
+      if (!response.ok) throw new Error(`smolstat: the payment wasn't recorded (${response.status})`)
     }
   }
 

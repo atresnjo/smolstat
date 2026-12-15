@@ -33,7 +33,13 @@ const icons = {
   settings: Hugeicons.Settings01Icon,
   trash: Hugeicons.Delete02Icon,
   check: Hugeicons.Tick02Icon,
-  copy: Hugeicons.Copy01Icon
+  copy: Hugeicons.Copy01Icon,
+  grid: Hugeicons.DashboardSquare01Icon,
+  wallet: Hugeicons.Wallet01Icon,
+  refresh: Hugeicons.Refresh01Icon,
+  "external-link": Hugeicons.ArrowUpRight01Icon,
+  key: Hugeicons.Key01Icon,
+  route: Hugeicons.Route01Icon
 }
 
 type Element = readonly [string, Readonly<Record<string, string | number>>]

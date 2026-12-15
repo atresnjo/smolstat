@@ -6,6 +6,7 @@ import {
   type EventPage,
   type EventRow,
   type Facets,
+  type Money,
   type PeoplePage,
   type Person,
   PersonNotFound,
@@ -20,6 +21,7 @@ import {
 import { Db } from "./db/Db.ts"
 import { events, profiles, rollups, sessions } from "./db/schema.ts"
 import { day, dayKey, floorDay, Rollups, sessionColumns } from "./Rollups.ts"
+import { Payments } from "./Payments.ts"
 import { Sites } from "./Sites.ts"
 
 const hour = 3_600_000
@@ -59,6 +61,8 @@ export interface PropertySummary {
 
 export class Analytics extends Context.Service<Analytics, {
   readonly stats: (siteId: string, range: Range) => Effect.Effect<Stats, SiteNotFound>
+  // The totals, the previous span's totals and the series, without breakdowns.
+  readonly headline: (siteId: string, range: Range) => Effect.Effect<Pick<Stats, "totals" | "previous" | "series">, SiteNotFound>
   readonly breakdown: (siteId: string, range: Range, dimension: Dimension, limit: number) => Effect.Effect<ReadonlyArray<Row>, SiteNotFound>
   readonly events: (siteId: string, filters: EventFilters) => Effect.Effect<EventPage, SiteNotFound>
   readonly facets: (siteId: string, range: Range) => Effect.Effect<Facets, SiteNotFound>
@@ -73,6 +77,7 @@ export class Analytics extends Context.Service<Analytics, {
       const db = yield* Db
       const sites = yield* Sites
       const rollups_ = yield* Rollups
+      const payments = yield* Payments
 
       const requireSite = (siteId: string) =>
         sites.lookup(siteId).pipe(
@@ -245,6 +250,18 @@ export class Analytics extends Context.Service<Analytics, {
         return { totals, previous, series, breakdowns } satisfies Stats
       })
 
+      const headline = Effect.fn("Analytics.headline")(function* (siteId: string, range: Range) {
+        yield* requireSite(siteId)
+        const { spec, since, until } = window(range)
+        const rolledUntil = yield* rollups_.rolledUntil(siteId)
+        const [totals, previous, series] = yield* Effect.all([
+          totalsBetween(siteId, since, until, rolledUntil),
+          totalsBetween(siteId, since - spec.span, since, rolledUntil),
+          seriesBetween(siteId, range, since, until, rolledUntil)
+        ]).pipe(Effect.orDie)
+        return { totals, previous, series }
+      })
+
       const breakdown = Effect.fn("Analytics.breakdown")(function* (siteId: string, range: Range, dimension: Dimension, limit: number) {
         yield* requireSite(siteId)
         const { since, until } = window(range)
@@ -325,8 +342,9 @@ export class Analytics extends Context.Service<Analytics, {
           db.select({ profile: profiles, events: eventCount }).from(profiles).where(where).orderBy(desc(profiles.lastSeen)).limit(limit),
           db.select({ n: sql<number>`count(*)` }).from(profiles).where(where)
         ]).pipe(Effect.orDie)
+        const revenue = yield* payments.forPeople(siteId, found.map(({ profile }) => profile.userId))
         return {
-          rows: found.map(({ profile, events }) => toPerson(profile, events)),
+          rows: found.map(({ profile, events }) => toPerson(profile, events, revenue.get(profile.userId) ?? [])),
           total: count[0]?.n ?? 0
         } satisfies PeoplePage
       })
@@ -339,7 +357,8 @@ export class Analytics extends Context.Service<Analytics, {
           .where(and(eq(profiles.siteId, siteId), eq(profiles.userId, userId)))
           .pipe(Effect.orDie)
         if (found === undefined) return yield* new PersonNotFound({ userId })
-        return toPerson(found.profile, found.events)
+        const revenue = yield* payments.forPeople(siteId, [userId])
+        return toPerson(found.profile, found.events, revenue.get(userId) ?? [])
       })
 
       const properties = Effect.fn("Analytics.properties")(function* (siteId: string, range: Range, event: string) {
@@ -398,7 +417,7 @@ export class Analytics extends Context.Service<Analytics, {
         return results
       })
 
-      return Analytics.of({ stats, breakdown, events: eventsPage, facets, people, person, properties, funnel })
+      return Analytics.of({ stats, headline, breakdown, events: eventsPage, facets, people, person, properties, funnel })
     })
   )
 }
@@ -450,7 +469,7 @@ const toEventRow = (row: typeof events.$inferSelect): EventRow => ({
   props: parseProps(row.props)
 })
 
-const toPerson = (row: typeof profiles.$inferSelect, events: number): Person => ({
+const toPerson = (row: typeof profiles.$inferSelect, events: number, revenue: ReadonlyArray<Money>): Person => ({
   userId: row.userId,
   traits: parseProps(row.traits) ?? {},
   firstSeen: row.firstSeen,
@@ -459,7 +478,8 @@ const toPerson = (row: typeof profiles.$inferSelect, events: number): Person => 
   browser: row.browser,
   os: row.os,
   device: row.device,
-  events
+  events,
+  revenue
 })
 
 // "plan=pro" filters on props.plan. The key goes into a bound JSON path.

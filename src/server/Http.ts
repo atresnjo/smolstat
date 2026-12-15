@@ -9,8 +9,11 @@ import { Auth, sessionDays } from "./Auth.ts"
 import { GeoIp } from "./GeoIp.ts"
 import { Ingest, type RequestInfo } from "./Ingest.ts"
 import { Live } from "./Live.ts"
+import { Payments } from "./Payments.ts"
 import { Rollups } from "./Rollups.ts"
 import { Sites } from "./Sites.ts"
+import { Stripe } from "./Stripe.ts"
+import { siteSummaries } from "./Summary.ts"
 
 const requestInfo = (request: HttpServerRequest.HttpServerRequest): RequestInfo => ({
   // Behind a proxy such as Traefik the client is the first forwarded address.
@@ -21,6 +24,14 @@ const requestInfo = (request: HttpServerRequest.HttpServerRequest): RequestInfo 
   // Set by Cloudflare or Vercel when they sit in front.
   country: request.headers["cf-ipcountry"] ?? request.headers["x-vercel-ip-country"]
 })
+
+// Where the browser reached this server, for links such as the Stripe webhook.
+const originOf = (request: HttpServerRequest.HttpServerRequest) => {
+  const url = new URL(request.url, "http://local")
+  const proto = request.headers["x-forwarded-proto"]?.split(",")[0]?.trim() ?? url.protocol.replace(":", "")
+  const host = request.headers["x-forwarded-host"]?.split(",")[0]?.trim() ?? request.headers["host"] ?? url.host
+  return `${proto}://${host}`
+}
 
 const sessionCookie = "smolstat_session"
 
@@ -88,8 +99,10 @@ const StatsHandlers = HttpApiBuilder.group(
   "stats",
   Effect.fn(function* (handlers) {
     const analytics = yield* Analytics
+    const services = yield* Effect.context<Analytics | Sites | Payments | Live>()
     return handlers.handleAll({
-      get: ({ params, query }) => analytics.stats(params.site, query.range)
+      get: ({ params, query }) => analytics.stats(params.site, query.range),
+      summary: ({ query }) => siteSummaries(query.range).pipe(Effect.provide(services))
     })
   })
 )
@@ -108,9 +121,56 @@ const ExploreHandlers = HttpApiBuilder.group(
   })
 )
 
-const ApiRoutes = HttpApiBuilder.layer(Api).pipe(
-  Layer.provide([AuthHandlers, SitesHandlers, StatsHandlers, ExploreHandlers])
+const RevenueHandlers = HttpApiBuilder.group(
+  Api,
+  "revenue",
+  Effect.fn(function* (handlers) {
+    const payments = yield* Payments
+    return handlers.handleAll({
+      get: ({ params, query }) => payments.revenue(params.site, query.range),
+      payments: ({ params, query }) => payments.list(params.site, query),
+      record: ({ params, payload }) => payments.record(params.site, payload, "api")
+    })
+  })
 )
+
+const StripeHandlers = HttpApiBuilder.group(
+  Api,
+  "stripe",
+  Effect.fn(function* (handlers) {
+    const stripe = yield* Stripe
+    return handlers.handleAll({
+      status: () => stripe.status,
+      connect: ({ payload, request }) => stripe.connect(payload.key, originOf(request)),
+      disconnect: () => stripe.disconnect,
+      routes: ({ payload }) => stripe.setRoutes(payload.routes, payload.fallback),
+      sync: () => stripe.sync
+    })
+  })
+)
+
+const ApiRoutes = HttpApiBuilder.layer(Api).pipe(
+  Layer.provide([AuthHandlers, SitesHandlers, StatsHandlers, ExploreHandlers, RevenueHandlers, StripeHandlers])
+)
+
+// Stripe posts charges here. The signature, made with the webhook's secret,
+// is the authentication, so the path is public.
+const stripeWebhookPath = "/api/stripe/webhook"
+
+const StripeWebhookRoutes = HttpRouter.use(Effect.fnUntraced(function* (router) {
+  const stripe = yield* Stripe
+  yield* router.add("POST", stripeWebhookPath, (request) =>
+    request.text.pipe(
+      Effect.orElseSucceed(() => ""),
+      Effect.flatMap((body) => stripe.webhook(body, request.headers["stripe-signature"])),
+      Effect.as(HttpServerResponse.empty({ status: 200 })),
+      Effect.catch((rejection) =>
+        Effect.succeed(HttpServerResponse.text(rejection === "notConnected" ? "Stripe isn't connected" : "Bad signature", {
+          status: rejection === "notConnected" ? 404 : 400
+        }))
+      )
+    ))
+}))
 
 // Any site may send events, so the ingest endpoint allows every origin.
 const cors = {
@@ -180,7 +240,7 @@ const AssetRoutes = HttpRouter.use(Effect.fnUntraced(function* (router) {
 // many installs never connect an agent. Once loaded it stays.
 const McpRoutes = HttpRouter.use(Effect.fnUntraced(function* (router) {
   const scope = yield* Effect.scope
-  const services = yield* Effect.context<Analytics | Sites>()
+  const services = yield* Effect.context<Analytics | Sites | Payments | Live | Stripe>()
   // The MCP layer gets a router of its own, which lives as long as this one
   // and handles everything under /mcp.
   const handler = yield* Effect.cached(
@@ -204,6 +264,7 @@ const publicPaths = new Set([
   "/api/auth/setup",
   "/api/auth/login",
   "/api/auth/logout",
+  stripeWebhookPath,
   ...assets.map((asset) => asset.path),
   ...viewPaths
 ])
@@ -232,10 +293,11 @@ const Guard = HttpRouter.middleware(
 )
 
 // Shared by the API, the MCP tools and ingest, so each is built once.
-const Services = Layer.mergeAll(Analytics.layer, GeoIp.layer, Auth.layer, Live.layer).pipe(
+const Services = Layer.mergeAll(Analytics.layer, Stripe.layer, GeoIp.layer, Auth.layer, Live.layer).pipe(
+  Layer.provideMerge(Payments.layer),
   Layer.provideMerge(Layer.mergeAll(Sites.layer, Rollups.layer))
 )
 
-export const AppRoutes = Layer.mergeAll(ApiRoutes, McpRoutes, IngestRoutes, LiveRoutes, AssetRoutes, Guard).pipe(
+export const AppRoutes = Layer.mergeAll(ApiRoutes, McpRoutes, IngestRoutes, LiveRoutes, StripeWebhookRoutes, AssetRoutes, Guard).pipe(
   Layer.provide(Services)
 )

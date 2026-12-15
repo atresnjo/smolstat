@@ -3,7 +3,8 @@
 import type { View } from "@effect/ui"
 import { ToggleGroup } from "@effect/ui-kit"
 import type { Html } from "@effect/ui/html"
-import type { Range } from "../shared/Api.ts"
+import type { Money, Range } from "../shared/Api.ts"
+import { formatMoney } from "../shared/money.ts"
 import logo from "./favicon.svg"
 
 type H<M> = Html.H<M>
@@ -57,6 +58,37 @@ export const timeAgo = (ts: number, now = Date.now()) => {
 
 export const fullTime = (ts: number) =>
   new Date(ts).toLocaleString("en", { dateStyle: "medium", timeStyle: "medium" })
+
+// Revenue in its currencies, the most used first: "$1,240 + €90".
+export const formatRevenue = (money: ReadonlyArray<Money>, compact = false) =>
+  money.length === 0 ? "–" : money.map((m) => formatMoney(m.amount, m.currency, compact)).join(" + ")
+
+// The amount in `currency`, 0 when there is none.
+export const amountIn = (money: ReadonlyArray<Money>, currency: string) => money.find((m) => m.currency === currency)?.amount ?? 0
+
+// Change since the previous period of the same length.
+
+export type Direction = "up" | "down" | "flat"
+
+export interface Change {
+  readonly short: string
+  readonly direction: Direction
+}
+
+export const percentChange = (current: number, previous: number): Change => {
+  if (previous === 0) return current === 0 ? { short: "0%", direction: "flat" } : { short: "New", direction: "up" }
+  const pct = Math.round(((current - previous) / previous) * 100)
+  if (pct >= 1000) return { short: `${Math.round(current / previous)}×`, direction: "up" }
+  return pct === 0
+    ? { short: "0%", direction: "flat" }
+    : { short: `${pct > 0 ? "+" : "−"}${Math.abs(pct)}%`, direction: pct > 0 ? "up" : "down" }
+}
+
+export const changeTone = {
+  up: { pill: "bg-good-soft text-good", text: "text-good" },
+  down: { pill: "bg-bad-soft text-bad", text: "text-bad" },
+  flat: { pill: "bg-flat-soft text-ink-2", text: "text-ink-3" }
+} as const
 
 export interface RangeInfo {
   readonly label: string

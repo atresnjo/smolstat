@@ -5,6 +5,7 @@ import { Effect, Layer, Match, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Range, Site, SiteId } from "../shared/Api.ts"
 import { Dropdown } from "./Dropdown.ts"
+import { AllSites } from "./pages/AllSites.ts"
 import { Events } from "./pages/Events.ts"
 import { Live } from "./pages/Live.ts"
 import { Overview } from "./pages/Overview.ts"
@@ -33,6 +34,7 @@ export const AppMessage = UiSchema.TaggedEnum({
   ClickedRange: { range: Range },
   ClickedView: { view: View },
   RequestedEventOverview: { name: Schema.String },
+  RequestedSiteOverview: { id: Schema.String },
   RequestedPersonPeople: { userId: Schema.String },
   UpdatedDraftId: { value: Schema.String },
   UpdatedDraftDomain: { value: Schema.String },
@@ -183,6 +185,7 @@ type H = Html.H<AppMessage>
 type Button = ReturnType<H["button"]["attr"]>
 
 const tabs: ReadonlyArray<readonly [View, string, string]> = [
+  ["Sites", "All sites", "grid"],
   ["Overview", "Overview", "chart"],
   ["Live", "Live", "globe"],
   ["Events", "Events", "list"],
@@ -198,7 +201,9 @@ const viewOf = (route: DashboardRoute): View => (route._tag === "NotFound" ? "Ov
 
 const open = (view: View, search: { readonly site?: string | undefined; readonly range: Range }) =>
   Command.asNoop(
-    view === "Overview"
+    view === "Sites"
+      ? Navigation.Sites.push({ search })
+      : view === "Overview"
       ? Navigation.Overview.push({ search })
       : view === "Live"
       ? Navigation.Live.push({ search })
@@ -208,7 +213,9 @@ const open = (view: View, search: { readonly site?: string | undefined; readonly
   )
 
 const subtitle = (view: View, domain: string, range: Range) =>
-  view === "Overview"
+  view === "Sites"
+    ? `Every site and what it makes over ${rangeInfo(range).phrase}`
+    : view === "Overview"
     ? `Visitors and events for ${domain} over ${rangeInfo(range).phrase}`
     : view === "Live"
     ? `Who is on ${domain} right now, as it happens`
@@ -552,10 +559,10 @@ const SignOutButton = (h: H, model: Model, className?: string) =>
 const PageHead = (h: H, view: View, range: Range, selected: Site) =>
   h.header.class("flex flex-wrap items-end justify-between gap-4").children(
     h.div.children(
-      h.h1.class("text-[30px] leading-tight font-semibold tracking-tight").children(view),
+      h.h1.class("text-[30px] leading-tight font-semibold tracking-tight").children(tabs.find(([tab]) => tab === view)?.[1] ?? view),
       h.p.class("mt-1.5 text-[17px] text-ink-2").children(subtitle(view, selected.domain, range))
     ),
-    (view === "Overview" || view === "Events") &&
+    (view === "Sites" || view === "Overview" || view === "Events") &&
       ToggleGroup(h, {
         key: "range",
         props: { value: [range], items: ranges.map(([range]) => ({ value: range })) },
@@ -589,11 +596,20 @@ const FirstSite = (h: H, model: Model, saving: boolean) =>
 // search updates it in place, so its queries keep their last results.
 const Page = (h: H, route: DashboardRoute, site: Site) =>
   DashboardRoute.match(route, {
+    Sites: (route) =>
+      AllSites(h, {
+        key: "/sites",
+        props: { route },
+        onEmit: { RequestedSite: ({ id }) => AppMessage.RequestedSiteOverview({ id }) }
+      }),
     Overview: (route) =>
       Overview(h, {
         key: `/:${site.id}`,
         props: { route, site: site.id, domain: site.domain },
-        onEmit: { RequestedEvent: ({ name }) => AppMessage.RequestedEventOverview({ name }) }
+        onEmit: {
+          RequestedEvent: ({ name }) => AppMessage.RequestedEventOverview({ name }),
+          RequestedPerson: ({ userId }) => AppMessage.RequestedPersonPeople({ userId })
+        }
       }),
     Live: () => Live(h, { key: `/live:${site.id}`, props: { site: site.id, domain: site.domain } }),
     Events: (route) => Events(h, { key: `/events:${site.id}`, props: { route, site: site.id } }),
@@ -640,12 +656,13 @@ export const AppNoDeps = AppDef.make({
       ForgotCopied: ({ id }) => ($.model.copied === id ? $.evolve({ copied: null }) : $.evolve({})),
       ClickedRange: ({ range }) => {
         const route = $.model.route
-        return route._tag === "Overview" || route._tag === "Events"
+        return route._tag === "Sites" || route._tag === "Overview" || route._tag === "Events"
           ? $.run(Command.asNoop(Router.patchSearch(DashboardRoute, route, { range })))
           : $.evolve({})
       },
       ClickedView: ({ view }) => (view === viewOf($.model.route) ? $.evolve({}) : $.run(open(view, carried($.model.route)))),
       RequestedEventOverview: ({ name }) => $.run(Command.asNoop(Navigation.Events.push({ search: { ...carried($.model.route), name } }))),
+      RequestedSiteOverview: ({ id }) => $.run(open("Overview", { site: id, range: carried($.model.route).range })),
       RequestedPersonPeople: ({ userId }) =>
         $.run(Command.asNoop(Navigation.Events.push({ search: { ...carried($.model.route), person: userId } }))),
       UpdatedDraftId: ({ value }) => $.evolve({ draftId: value.trim().toLowerCase() }),
