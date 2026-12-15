@@ -111,6 +111,43 @@ export const profiles = sqliteTable(
   ]
 )
 
+// Money a site took, recorded through POST /api/payments/:site or the SDK, or
+// imported from Stripe. A payment belongs to a person by user id, or by email
+// when it has none: the person whose `email` trait matches.
+export const payments = sqliteTable(
+  "payments",
+  {
+    // "" for a Stripe charge no route sends to a site yet
+    siteId: text("site_id").notNull(),
+    // Yours, or Stripe's charge id. Recording the same id again replaces it.
+    id: text("id").notNull(),
+    ts: integer("ts").notNull(),
+    // In the currency's minor unit, such as cents.
+    amount: integer("amount").notNull(),
+    refunded: integer("refunded").notNull().default(0),
+    // ISO 4217, upper case
+    currency: text("currency").notNull(),
+    userId: text("user_id"),
+    // lower case
+    email: text("email"),
+    description: text("description"),
+    // "api" or "stripe"
+    source: text("source").notNull(),
+    // Stripe only, for routing the charge to a site: the product bought, the
+    // host of the checkout's success URL, and a `site` set in its metadata.
+    product: text("product"),
+    domain: text("domain"),
+    siteHint: text("site_hint")
+  },
+  (t) => [
+    primaryKey({ columns: [t.siteId, t.id] }),
+    index("payments_site_ts").on(t.siteId, t.ts),
+    index("payments_site_user").on(t.siteId, t.userId),
+    index("payments_site_email").on(t.siteId, t.email),
+    index("payments_source_id").on(t.source, t.id)
+  ]
+)
+
 export const settings = sqliteTable("settings", {
   key: text("key").primaryKey(),
   value: text("value").notNull()

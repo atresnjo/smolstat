@@ -1,5 +1,6 @@
 import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup } from "effect/http-api"
+import { isCurrency } from "./money.ts"
 
 export const Range = Schema.Literals(["24h", "7d", "30d", "90d"])
 export type Range = typeof Range.Type
@@ -120,6 +121,14 @@ export const Facets = Schema.Struct({
 })
 export interface Facets extends Schema.Schema.Type<typeof Facets> {}
 
+// An amount in a currency's major unit, such as 12.5 for $12.50.
+export const Money = Schema.Struct({
+  // ISO 4217, such as USD
+  currency: Schema.String,
+  amount: Schema.Number
+})
+export interface Money extends Schema.Schema.Type<typeof Money> {}
+
 export const Person = Schema.Struct({
   userId: Schema.String,
   traits: Props,
@@ -129,7 +138,9 @@ export const Person = Schema.Struct({
   browser: Schema.NullOr(Schema.String),
   os: Schema.NullOr(Schema.String),
   device: Schema.NullOr(Schema.String),
-  events: Schema.Number
+  events: Schema.Number,
+  // What they paid in all time, net of refunds, per currency, biggest first.
+  revenue: Schema.Array(Money)
 })
 export interface Person extends Schema.Schema.Type<typeof Person> {}
 
@@ -138,6 +149,138 @@ export const PeoplePage = Schema.Struct({
   total: Schema.Number
 })
 export interface PeoplePage extends Schema.Schema.Type<typeof PeoplePage> {}
+
+export const PaymentSource = Schema.Literals(["api", "stripe"])
+export type PaymentSource = typeof PaymentSource.Type
+
+export const Payment = Schema.Struct({
+  id: Schema.String,
+  ts: Schema.Number,
+  currency: Schema.String,
+  // major units; `net` is what is left after refunds
+  amount: Schema.Number,
+  refunded: Schema.Number,
+  net: Schema.Number,
+  userId: Schema.NullOr(Schema.String),
+  email: Schema.NullOr(Schema.String),
+  description: Schema.NullOr(Schema.String),
+  source: PaymentSource
+})
+export interface Payment extends Schema.Schema.Type<typeof Payment> {}
+
+export const PaymentPage = Schema.Struct({
+  rows: Schema.Array(Payment),
+  total: Schema.Number
+})
+export interface PaymentPage extends Schema.Schema.Type<typeof PaymentPage> {}
+
+// What POST /api/payments/:site takes.
+export const NewPayment = Schema.Struct({
+  // Your id for the payment, such as an order or invoice id. Recording the
+  // same id again replaces the payment, so retries and refunds are safe.
+  // Left out, a random one is made.
+  id: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200))),
+  // In the major unit: 49.99 for $49.99.
+  amount: Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0)),
+  currency: Schema.String.check(Schema.makeFilter((code: string) => isCurrency(code) || "Expected an ISO 4217 currency code, such as USD")),
+  // How much of it was refunded, in the major unit.
+  refunded: Schema.optional(Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0))),
+  // Who paid: the id you pass to identify(), or their email when you don't
+  // have it. An email links the payment to the person with that `email` trait.
+  userId: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
+  email: Schema.optional(Schema.String.check(Schema.isMaxLength(320))),
+  description: Schema.optional(Schema.String.check(Schema.isMaxLength(500))),
+  // Unix milliseconds; now when left out.
+  ts: Schema.optional(Schema.Number)
+})
+export interface NewPayment extends Schema.Schema.Type<typeof NewPayment> {}
+
+export const Customer = Schema.Struct({
+  // The user id, or the email for payments nobody identified yet.
+  person: Schema.String,
+  userId: Schema.NullOr(Schema.String),
+  email: Schema.NullOr(Schema.String),
+  currency: Schema.String,
+  amount: Schema.Number,
+  payments: Schema.Number
+})
+export interface Customer extends Schema.Schema.Type<typeof Customer> {}
+
+export const RevenuePoint = Schema.Struct({ bucket: Schema.String, amount: Schema.Number })
+export interface RevenuePoint extends Schema.Schema.Type<typeof RevenuePoint> {}
+
+// Money a site took in a range, net of refunds.
+export const Revenue = Schema.Struct({
+  // per currency, biggest first
+  totals: Schema.Array(Money),
+  // the same span right before this one
+  previous: Schema.Array(Money),
+  refunded: Schema.Array(Money),
+  payments: Schema.Number,
+  // distinct people (or emails) who paid
+  customers: Schema.Number,
+  // The series is in the biggest currency; null when nothing was paid.
+  currency: Schema.NullOr(Schema.String),
+  series: Schema.Array(RevenuePoint),
+  topCustomers: Schema.Array(Customer)
+})
+export interface Revenue extends Schema.Schema.Type<typeof Revenue> {}
+
+// One site's numbers for the all-sites view.
+export const SiteSummary = Schema.Struct({
+  id: Schema.String,
+  domain: Schema.String,
+  // visitors seen in the last 5 minutes
+  live: Schema.Number,
+  totals: Totals,
+  previous: Totals,
+  series: Schema.Array(Point),
+  revenue: Schema.Array(Money),
+  previousRevenue: Schema.Array(Money)
+})
+export interface SiteSummary extends Schema.Schema.Type<typeof SiteSummary> {}
+
+// A Stripe product and the site its charges go to.
+export const StripeRoute = Schema.Struct({
+  product: Schema.String,
+  name: Schema.String,
+  // null: the checkout's domain or the charge's `site` metadata decides
+  site: Schema.NullOr(Schema.String),
+  // its charges in the last 30 days
+  payments: Schema.Number,
+  revenue: Schema.Array(Money)
+})
+export interface StripeRoute extends Schema.Schema.Type<typeof StripeRoute> {}
+
+// The server's Stripe connection. One Stripe account feeds every site: each
+// charge goes to the site its `site` metadata names, else the site its
+// product is routed to, else the site whose domain the checkout ran on, else
+// the fallback site. With no fallback it waits, unrouted, for a route.
+export const StripeStatus = Schema.Struct({
+  connected: Schema.Boolean,
+  account: Schema.NullOr(Schema.String),
+  livemode: Schema.Boolean,
+  // Whether Stripe pushes new charges to /api/stripe/webhook. Without it a
+  // sync every 15 minutes picks them up.
+  webhook: Schema.Boolean,
+  webhookError: Schema.NullOr(Schema.String),
+  syncing: Schema.Boolean,
+  // charges seen by the sync that runs or ran last
+  synced: Schema.Number,
+  lastSync: Schema.NullOr(Schema.Number),
+  error: Schema.NullOr(Schema.String),
+  routes: Schema.Array(StripeRoute),
+  fallback: Schema.NullOr(Schema.String),
+  // last 30 days of charges that no route sends anywhere
+  unrouted: Schema.Struct({ payments: Schema.Number, revenue: Schema.Array(Money) })
+})
+export interface StripeStatus extends Schema.Schema.Type<typeof StripeStatus> {}
+
+export class StripeConnectFailed extends Schema.TaggedError<StripeConnectFailed>()(
+  "StripeConnectFailed",
+  { message: Schema.String },
+  { httpApiStatus: 400 }
+) {}
 
 // Who is on a site right now: visitors seen in the last few minutes, as the
 // live view's stream sends them (see /api/live/:site).
@@ -206,7 +349,7 @@ export class SitesGroup extends HttpApiGroup.make("sites")
       success: Site,
       error: SiteNotFound
     }),
-    // Removes the site with all of its events, visits, people and rollups.
+    // Removes the site with all of its events, visits, people, payments and rollups.
     HttpApiEndpoint.delete("remove", "/sites/:site", {
       params: { site: Schema.String },
       error: SiteNotFound
@@ -221,6 +364,41 @@ export class StatsGroup extends HttpApiGroup.make("stats")
       params: { site: Schema.String },
       query: { range: Range },
       success: Stats,
+      error: SiteNotFound
+    }),
+    // Every site's totals at once, for the all-sites view.
+    HttpApiEndpoint.get("summary", "/summary", {
+      query: { range: Range },
+      success: Schema.Array(SiteSummary)
+    })
+  )
+  .prefix("/api")
+{}
+
+export class RevenueGroup extends HttpApiGroup.make("revenue")
+  .add(
+    HttpApiEndpoint.get("get", "/revenue/:site", {
+      params: { site: Schema.String },
+      query: { range: Range },
+      success: Revenue,
+      error: SiteNotFound
+    }),
+    HttpApiEndpoint.get("payments", "/payments/:site", {
+      params: { site: Schema.String },
+      query: {
+        range: Range,
+        // a user id or an email
+        person: Schema.optional(Schema.String),
+        limit: Schema.optional(Schema.Number)
+      },
+      success: PaymentPage,
+      error: SiteNotFound
+    }),
+    // Records a payment. Takes the API token, so call it from your server.
+    HttpApiEndpoint.post("record", "/payments/:site", {
+      params: { site: Schema.String },
+      payload: NewPayment,
+      success: Payment,
       error: SiteNotFound
     })
   )
@@ -307,7 +485,31 @@ export class AuthGroup extends HttpApiGroup.make("auth")
   .prefix("/api")
 {}
 
-export class Api extends HttpApi.make("smolstat").add(AuthGroup).add(SitesGroup).add(StatsGroup).add(ExploreGroup) {}
+export class StripeGroup extends HttpApiGroup.make("stripe")
+  .add(
+    HttpApiEndpoint.get("status", "/stripe", { success: StripeStatus }),
+    // Checks a restricted key, adds the webhook when Stripe can reach this
+    // server, and imports the last 90 days of charges in the background.
+    HttpApiEndpoint.post("connect", "/stripe/connect", {
+      payload: Schema.Struct({ key: Schema.String.check(Schema.isMinLength(20), Schema.isMaxLength(300)) }),
+      success: StripeStatus,
+      error: StripeConnectFailed
+    }),
+    // Removes the webhook and forgets the key. Imported payments stay.
+    HttpApiEndpoint.post("disconnect", "/stripe/disconnect", { success: StripeStatus }),
+    HttpApiEndpoint.put("routes", "/stripe/routes", {
+      payload: Schema.Struct({
+        routes: Schema.Array(Schema.Struct({ product: Schema.String, site: Schema.NullOr(Schema.String) })),
+        fallback: Schema.NullOr(Schema.String)
+      }),
+      success: StripeStatus
+    }),
+    HttpApiEndpoint.post("sync", "/stripe/sync", { success: StripeStatus })
+  )
+  .prefix("/api")
+{}
+
+export class Api extends HttpApi.make("smolstat").add(AuthGroup).add(SitesGroup).add(StatsGroup).add(ExploreGroup).add(RevenueGroup).add(StripeGroup) {}
 
 // What the SDK posts to /api/event. Short keys keep the beacon small.
 export const IncomingEvent = Schema.Struct({

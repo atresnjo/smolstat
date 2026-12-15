@@ -4,17 +4,25 @@ import {
   Dimension,
   EventPage,
   Facets,
+  PaymentPage,
   PeoplePage,
   Person,
   PersonNotFound,
   Range,
+  Revenue,
   Row,
   Site,
   SiteNotFound,
-  Stats
+  SiteSummary,
+  Stats,
+  StripeStatus
 } from "../shared/Api.ts"
 import { Analytics } from "./Analytics.ts"
+import { Live } from "./Live.ts"
+import { Payments } from "./Payments.ts"
 import { Sites } from "./Sites.ts"
+import { Stripe } from "./Stripe.ts"
+import { siteSummaries } from "./Summary.ts"
 
 const site = Schema.String.annotate({ description: "Site id, from list_sites" })
 const range = Range.annotate({ description: "Time window ending now: 24h, 7d, 30d or 90d" })
@@ -23,6 +31,41 @@ const failure = Schema.Union([SiteNotFound, PersonNotFound])
 const ListSites = Tool.make("list_sites", {
   description: "List the sites smolstat tracks. Use a site's id in every other tool.",
   success: Schema.Array(Site)
+}).annotate(Tool.Readonly, true)
+
+const GetSitesSummary = Tool.make("get_sites_summary", {
+  description:
+    "Every site at once: visitors, pageviews, visits, bounce rate, visit length, events and people for the range and the range before it, a visitor series, net revenue per currency for both ranges, and visitors live right now. Use it to compare sites or to see how much each one makes.",
+  parameters: Schema.Struct({ range }),
+  success: Schema.Array(SiteSummary)
+}).annotate(Tool.Readonly, true)
+
+const GetRevenue = Tool.make("get_revenue", {
+  description:
+    "Money a site took in the range, net of refunds: totals per currency, the range before it, refunds, payment and customer counts, a series in the main currency, and the top 10 paying people. Amounts are in major units (12.5 is $12.50).",
+  parameters: Schema.Struct({ site, range }),
+  success: Revenue,
+  failure,
+  failureMode: "return"
+}).annotate(Tool.Readonly, true)
+
+const ListPayments = Tool.make("list_payments", {
+  description: "Payments, newest first, with amount, refund, currency, who paid (user id and email), description and source (stripe or api).",
+  parameters: Schema.Struct({
+    site,
+    range,
+    person: Schema.optional(Schema.String.annotate({ description: "A user id or an email" })),
+    limit: Schema.optional(Schema.Number.annotate({ description: "1 to 500, default 50" }))
+  }),
+  success: PaymentPage,
+  failure,
+  failureMode: "return"
+}).annotate(Tool.Readonly, true)
+
+const GetStripeStatus = Tool.make("get_stripe_status", {
+  description:
+    "Whether Stripe is connected, whether its webhook works, the last sync, and how charges are routed to sites: each product's site and last-30-day revenue, the fallback site, and what nothing routes yet.",
+  success: StripeStatus
 }).annotate(Tool.Readonly, true)
 
 const GetOverview = Tool.make("get_overview", {
@@ -102,7 +145,7 @@ const GetFunnel = Tool.make("get_funnel", {
 }).annotate(Tool.Readonly, true)
 
 const FindPeople = Tool.make("find_people", {
-  description: "Identified people, most recently seen first. The search matches user ids and trait values such as an email.",
+  description: "Identified people, most recently seen first, with what each paid in all time. The search matches user ids and trait values such as an email.",
   parameters: Schema.Struct({
     site,
     search: Schema.optional(Schema.String),
@@ -114,7 +157,7 @@ const FindPeople = Tool.make("find_people", {
 }).annotate(Tool.Readonly, true)
 
 const GetPerson = Tool.make("get_person", {
-  description: "One person's traits, first and last seen, last country and device, and event count. Use query_events with person for their events.",
+  description: "One person's traits, first and last seen, last country and device, event count and all-time revenue. Use query_events with person for their events and list_payments with person for their payments.",
   parameters: Schema.Struct({ site, userId: Schema.String }),
   success: Person,
   failure,
@@ -123,6 +166,10 @@ const GetPerson = Tool.make("get_person", {
 
 export const SmolstatToolkit = Toolkit.make(
   ListSites,
+  GetSitesSummary,
+  GetRevenue,
+  ListPayments,
+  GetStripeStatus,
   GetOverview,
   GetBreakdown,
   QueryEvents,
@@ -137,8 +184,15 @@ const ToolHandlers = SmolstatToolkit.toLayer(
   Effect.gen(function* () {
     const sites = yield* Sites
     const analytics = yield* Analytics
+    const payments = yield* Payments
+    const stripe = yield* Stripe
+    const services = yield* Effect.context<Analytics | Sites | Payments | Live>()
     return SmolstatToolkit.of({
       list_sites: () => sites.list,
+      get_sites_summary: ({ range }) => siteSummaries(range).pipe(Effect.provide(services)),
+      get_revenue: ({ site, range }) => payments.revenue(site, range),
+      list_payments: ({ site, ...query }) => payments.list(site, query),
+      get_stripe_status: () => stripe.status,
       get_overview: ({ site, range }) => analytics.stats(site, range),
       get_breakdown: ({ site, range, dimension, limit }) => analytics.breakdown(site, range, dimension, limit ?? 20),
       query_events: ({ site, ...filters }) => analytics.events(site, filters),
@@ -156,7 +210,7 @@ export const McpRoutes = McpServer.layerHttp({
   name: "smolstat",
   version: "1.0.0",
   instructions:
-    "smolstat is a small self-hosted web analytics server. Start with list_sites, then get_overview. Countries are ISO codes. Times are Unix milliseconds, UTC.",
+    "smolstat is a small self-hosted web analytics server that also records each site's revenue. Start with get_sites_summary for every site at once, or list_sites then get_overview for one. get_revenue and list_payments cover money; people carry what they paid. Countries are ISO codes. Times are Unix milliseconds, UTC. Money is in major units per ISO currency.",
   path: "/mcp",
   protocols: [McpProtocol.v2025_06_18, McpProtocol.v2025_03_26, McpProtocol.v2025_11_25],
   registrations: McpServer.toolkit(SmolstatToolkit)

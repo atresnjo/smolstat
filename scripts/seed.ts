@@ -9,6 +9,7 @@ import { Database } from "bun:sqlite"
 const path = process.argv[2] ?? "./data/smolstat.db"
 const perDay = Number(process.argv[3] ?? 3000)
 const days = 90
+const day = 86_400_000
 const now = Date.now()
 const db = new Database(path)
 db.exec("pragma journal_mode = wal; pragma synchronous = off;")
@@ -104,7 +105,7 @@ const peopleFor = (site: string, count: number): Array<PersonSeed> =>
     }
   })
 
-db.exec("delete from events; delete from sessions; delete from profiles; delete from rollups;")
+db.exec("delete from events; delete from sessions; delete from profiles; delete from rollups; delete from payments;")
 db.exec("insert or ignore into sites (id, domain, created_at) values ('acme', 'acme.com', 0), ('widgets', 'widgets.dev', 0)")
 
 const insertEvent = db.prepare(
@@ -178,7 +179,36 @@ for (const [site, scale] of [["acme", 1], ["widgets", 0.18]] as const) {
   })()
 }
 
+// Payments: about a third of the people pay monthly, some once; a few
+// payments carry only an email, a few were refunded.
+const insertPayment = db.prepare(
+  "insert into payments (site_id, id, ts, amount, refunded, currency, user_id, email, description, source) values (?,?,?,?,?,?,?,?,?,?)"
+)
+const plans = { acme: [["Pro", 1900], ["Team", 4900]], widgets: [["Starter", 900], ["Plus", 2900]] } as const
+let paymentCount = 0
+db.transaction(() => {
+  for (const [site, options] of Object.entries(plans)) {
+    const people = db
+      .query<{ userId: string; firstSeen: number; email: string | null }, [string]>(
+        "select user_id as userId, first_seen as firstSeen, traits->>'email' as email from profiles where site_id = ?"
+      )
+      .all(site)
+    for (const person of people) {
+      if (random() > 0.35) continue
+      const [plan, cents] = options[random() < 0.75 ? 0 : 1]!
+      const monthly = random() < 0.7
+      for (let ts = person.firstSeen + day * random() * 3; ts < now; ts += 30 * day) {
+        const refunded = random() < 0.03 ? cents : 0
+        const linked = random() < 0.9
+        insertPayment.run(site, id(), Math.round(ts), cents, refunded, "USD", linked ? person.userId : null, person.email, `${plan} plan`, "api")
+        paymentCount++
+        if (!monthly) break
+      }
+    }
+  }
+})()
+
 db.exec("pragma optimize; pragma wal_checkpoint(truncate);")
 console.log(
-  `Seeded ${eventCount.toLocaleString()} events in ${sessionCount.toLocaleString()} sessions in ${Math.round(performance.now() - started)}ms`
+  `Seeded ${eventCount.toLocaleString()} events in ${sessionCount.toLocaleString()} sessions and ${paymentCount.toLocaleString()} payments in ${Math.round(performance.now() - started)}ms`
 )

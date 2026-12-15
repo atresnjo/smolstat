@@ -22,5 +22,18 @@ export const migrations: Array<MigrationMeta> = [
     "folderMillis": 1795731383000,
     "hash": "4d3b47e6d362aac9a01828625243c8fad4c7de76a708d5a31c08987aac3682bf",
     "name": "20261126221623_init"
+  },
+  {
+    "sql": [
+      "CREATE TABLE `payments` (\n\t`site_id` text NOT NULL,\n\t`id` text NOT NULL,\n\t`ts` integer NOT NULL,\n\t`amount` integer NOT NULL,\n\t`refunded` integer DEFAULT 0 NOT NULL,\n\t`currency` text NOT NULL,\n\t`user_id` text,\n\t`email` text,\n\t`description` text,\n\t`source` text NOT NULL,\n\t`product` text,\n\t`domain` text,\n\t`site_hint` text,\n\tCONSTRAINT `payments_pk` PRIMARY KEY(`site_id`, `id`)\n);\n",
+      "\nCREATE INDEX `payments_site_ts` ON `payments` (`site_id`,`ts`);",
+      "\nCREATE INDEX `payments_site_user` ON `payments` (`site_id`,`user_id`);",
+      "\nCREATE INDEX `payments_site_email` ON `payments` (`site_id`,`email`);",
+      "\nCREATE INDEX `payments_source_id` ON `payments` (`source`,`id`);"
+    ],
+    "bps": true,
+    "folderMillis": 1797336000000,
+    "hash": "12bf238cc5bd5ebe4a6f9966d2de39c55728e042175f6f1a8342fcaac0809923",
+    "name": "20261215120000_payments"
   }
 ]

@@ -2,13 +2,13 @@ import { asc, eq } from "drizzle-orm"
 import { Context, Effect, Layer, Ref } from "effect"
 import { type Site, SiteExists, SiteNotFound } from "../shared/Api.ts"
 import { Db } from "./db/Db.ts"
-import { events, profiles, rollups, sessions, sites } from "./db/schema.ts"
+import { events, payments, profiles, rollups, sessions, sites } from "./db/schema.ts"
 
 export class Sites extends Context.Service<Sites, {
   readonly list: Effect.Effect<ReadonlyArray<Site>>
   readonly create: (site: Site) => Effect.Effect<Site, SiteExists>
   readonly update: (id: string, domain: string) => Effect.Effect<Site, SiteNotFound>
-  // Deletes the site and everything recorded for it.
+  // Deletes the site and everything recorded for it, payments included.
   readonly remove: (id: string) => Effect.Effect<void, SiteNotFound>
   // Synchronous lookup for the ingest hot path.
   readonly lookup: (id: string) => Effect.Effect<Site | undefined>
@@ -71,6 +71,7 @@ export class Sites extends Context.Service<Sites, {
             yield* tx.delete(sessions).where(eq(sessions.siteId, id))
             yield* tx.delete(rollups).where(eq(rollups.siteId, id))
             yield* tx.delete(profiles).where(eq(profiles.siteId, id))
+            yield* tx.delete(payments).where(eq(payments.siteId, id))
             yield* tx.delete(sites).where(eq(sites.id, id))
           })
         ).pipe(Effect.orDie)
