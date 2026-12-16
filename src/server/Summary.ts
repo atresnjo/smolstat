@@ -12,13 +12,13 @@ export const siteSummaries = Effect.fn("siteSummaries")(function* (range: Range)
   const analytics = yield* Analytics
   const payments = yield* Payments
   const live = yield* Live
-  const { spec, since, until } = window(range)
+  const { since, until, previous } = window(range)
   const now = Date.now()
   const summaries = yield* Effect.forEach(yield* sites.list, (site) =>
     Effect.all([
       analytics.headline(site.id, range),
       payments.between(site.id, since, until),
-      payments.between(site.id, since - spec.span, since)
+      payments.between(site.id, previous.since, previous.until)
     ]).pipe(
       Effect.map(([headline, revenue, previousRevenue]): SiteSummary => ({
         id: site.id,

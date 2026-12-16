@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { and, desc, eq, gte, inArray, or, sql } from "drizzle-orm"
+import { and, desc, eq, gte, inArray, lt, or, sql } from "drizzle-orm"
 import { Context, Effect, Layer } from "effect"
 import {
   type Customer,
@@ -14,7 +14,8 @@ import {
   SiteNotFound
 } from "../shared/Api.ts"
 import { toMajor, toMinor } from "../shared/money.ts"
-import { ranges, window } from "./Analytics.ts"
+import { bucketsOf, type Window } from "../shared/range.ts"
+import { window } from "./Analytics.ts"
 import { Db } from "./db/Db.ts"
 import { payments, profiles } from "./db/schema.ts"
 import { Sites } from "./Sites.ts"
@@ -124,8 +125,8 @@ export class Payments extends Context.Service<Payments, {
 
       const list = Effect.fn("Payments.list")(function* (siteId: string, query: PaymentQuery) {
         yield* requireSite(siteId)
-        const { since } = window(query.range)
-        const where = and(eq(payments.siteId, siteId), gte(payments.ts, since), personWhere(query.person))
+        const { since, until } = window(query.range)
+        const where = and(eq(payments.siteId, siteId), gte(payments.ts, since), lt(payments.ts, until), personWhere(query.person))
         const limit = Math.min(Math.max(query.limit ?? 50, 1), 500)
         const [rows, count] = yield* Effect.all([
           db.select().from(payments).where(where).orderBy(desc(payments.ts)).limit(limit),
@@ -144,10 +145,11 @@ export class Payments extends Context.Service<Payments, {
 
       const revenue = Effect.fn("Payments.revenue")(function* (siteId: string, range: Range) {
         yield* requireSite(siteId)
-        const { spec, since, until } = window(range)
+        const win = window(range)
+        const { since, until, step } = win
         const [totals, previous, refunded, counts, customers] = yield* Effect.all([
           sums(siteId, since, until, "net"),
-          sums(siteId, since - spec.span, since, "net"),
+          sums(siteId, win.previous.since, win.previous.until, "net"),
           sums(siteId, since, until, "refunded"),
           db.get<{ payments: number; customers: number }>(sql`
             select count(*) as payments, count(distinct coalesce(user_id, 'email:' || email)) as customers from ${payments}
@@ -161,18 +163,16 @@ export class Payments extends Context.Service<Payments, {
         ]).pipe(Effect.orDie)
         const currency = totals[0]?.currency ?? null
         const series = currency === null
-          ? fillSeries([], since, until, range)
+          ? fillSeries([], win)
           : fillSeries(
             yield* db.all<{ bucket: string; minor: number }>(sql`
-              select strftime(${spec.format}, ts / 1000, 'unixepoch') as bucket, sum(amount - refunded) as minor from ${payments}
+              select strftime(${step.format}, ts / 1000, 'unixepoch') as bucket, sum(amount - refunded) as minor from ${payments}
               where site_id = ${siteId} and currency = ${currency} and ts >= ${since} and ts < ${until}
               group by 1`).pipe(
               Effect.map((rows) => rows.map((row) => ({ bucket: row.bucket, amount: toMajor(row.minor, currency) }))),
               Effect.orDie
             ),
-            since,
-            until,
-            range
+            win
           )
         return {
           totals,
@@ -261,14 +261,8 @@ export const toMoney = (rows: ReadonlyArray<{ readonly currency: string; readonl
     .sort((a, b) => b.n - a.n || b.minor - a.minor)
     .map((row) => ({ currency: row.currency, amount: toMajor(row.minor, row.currency) }))
 
-const fillSeries = (found: ReadonlyArray<RevenuePoint>, since: number, until: number, range: Range): Array<RevenuePoint> => {
-  const spec = ranges[range]
+const fillSeries = (found: ReadonlyArray<RevenuePoint>, win: Window): Array<RevenuePoint> => {
   const byBucket = new Map(found.map((point) => [point.bucket, point.amount]))
-  const points: Array<RevenuePoint> = []
-  for (let ts = since; ts < until; ts += spec.step) {
-    const bucket = spec.key(new Date(ts))
-    points.push({ bucket, amount: byBucket.get(bucket) ?? 0 })
-  }
-  return points
+  return bucketsOf(win).map((bucket) => ({ bucket, amount: byBucket.get(bucket) ?? 0 }))
 }
 

@@ -8,6 +8,8 @@ import { GetRevenue, GetStats } from "../queries.ts"
 import { DashboardRoute, PagesTab, PlacesTab, SourcesTab, TechTab } from "../routes.ts"
 import {
   amountIn,
+  barGap,
+  bucketLabel,
   changeTone,
   countryName,
   EmptyNote,
@@ -56,36 +58,32 @@ const OverviewDef = Html.component({
 type H = Html.H<OverviewMessage>
 
 const changeCaption = (current: number, previous: number, range: Range, kind: "pct" | "pts" | "secs" = "pct") => {
-  const span = rangeInfo(range).label
+  const before = rangeInfo(range).previous
   if (kind === "pts") {
     const diff = current - previous
-    return diff === 0 ? "No change" : `${diff > 0 ? "+" : "−"}${Math.abs(diff)} pts vs previous ${span}`
+    return diff === 0 ? "No change" : `${diff > 0 ? "+" : "−"}${Math.abs(diff)} pts vs ${before}`
   }
   if (kind === "secs") {
     const diff = current - previous
-    return diff === 0 ? "No change" : `${diff > 0 ? "+" : "−"}${formatDuration(Math.abs(diff))} vs previous ${span}`
+    return diff === 0 ? "No change" : `${diff > 0 ? "+" : "−"}${formatDuration(Math.abs(diff))} vs ${before}`
   }
   const change = percentChange(current, previous)
   return change.direction === "flat"
     ? "No change"
     : change.short === "New"
-    ? `None in the previous ${span}`
-    : `${change.short} vs previous ${span}`
+    ? `None in ${before}`
+    : `${change.short} vs ${before}`
 }
 
-const bucketLabel = (bucket: string, range: Range) =>
-  range === "24h"
-    ? new Date(`${bucket}:00Z`).toLocaleTimeString("en", { hour: "numeric" })
-    : new Date(`${bucket}T00:00:00Z`).toLocaleDateString("en", { month: "short", day: "numeric", timeZone: "UTC" })
-
 const VisitorsChart = (h: H, series: ReadonlyArray<Point>, range: Range) => {
+  const unit = rangeInfo(range).unit
   const max = Math.max(1, ...series.map((point) => point.visitors))
   const ticks = [0, Math.floor(series.length / 2), series.length - 1]
   return h.div.children(
     h.div
-      .class("relative flex h-40 items-end gap-[3px] bg-[linear-gradient(var(--color-grid)_1px,transparent_1px)] bg-size-[100%_25%]")
+      .class("relative flex h-40 items-end", barGap(series.length), "bg-[linear-gradient(var(--color-grid)_1px,transparent_1px)] bg-size-[100%_25%]")
       .attr("role", "img")
-      .attr("aria-label", `Unique visitors per ${rangeInfo(range).unit}, peak ${max}`)
+      .attr("aria-label", `Unique visitors per ${unit}, peak ${max}`)
       .children(
         ...series.map((point, index) =>
           h.div
@@ -95,7 +93,7 @@ const VisitorsChart = (h: H, series: ReadonlyArray<Point>, range: Range) => {
               "after:pointer-events-none after:absolute after:bottom-[calc(100%+8px)] after:z-10 after:hidden after:rounded-md after:bg-ink after:px-2.5 after:py-1 after:text-xs after:whitespace-nowrap after:text-page after:content-[attr(data-tip)] hover:after:block",
               index === 0 ? "after:left-0" : index === series.length - 1 ? "after:right-0" : "after:left-1/2 after:-translate-x-1/2"
             )
-            .attr("data-tip", `${bucketLabel(point.bucket, range)} · ${point.visitors} visitors · ${point.pageviews} pageviews`)
+            .attr("data-tip", `${bucketLabel(point.bucket, unit)} · ${point.visitors} visitors · ${point.pageviews} pageviews`)
             .children(
               h.div
                 .class(
@@ -109,7 +107,7 @@ const VisitorsChart = (h: H, series: ReadonlyArray<Point>, range: Range) => {
     h.div.class("flex justify-between pt-2 text-xs text-ink-3").children(
       ...ticks.map((index) => {
         const point = series[index]
-        return h.span.key(String(index)).children(point ? bucketLabel(point.bucket, range) : "")
+        return h.span.key(String(index)).children(point ? bucketLabel(point.bucket, unit) : "")
       })
     )
   )
@@ -127,11 +125,11 @@ const HeroCard = (h: H, stats: Stats, range: Range) => {
     ? change.short === "New"
       ? "first visitors in a while"
       : change.short.endsWith("×")
-      ? `${change.short} the ${info.label} before`
-      : `up ${change.short.slice(1)} on the ${info.label} before`
+      ? `${change.short} ${info.previous}`
+      : `up ${change.short.slice(1)} on ${info.previous}`
     : change.direction === "down"
-    ? `down ${change.short.slice(1)} on the ${info.label} before`
-    : `level with the ${info.label} before`
+    ? `down ${change.short.slice(1)} on ${info.previous}`
+    : `level with ${info.previous}`
   const tone = changeTone[change.direction]
 
   const FootStat = (label: string, value: string) =>
@@ -157,7 +155,7 @@ const HeroCard = (h: H, stats: Stats, range: Range) => {
     h.div.class("grid gap-3 border-t border-line pt-4 sm:grid-cols-3 sm:gap-0").children(
       FootStat(
         `Busiest ${info.unit}`,
-        peak && peak.visitors > 0 ? `${bucketLabel(peak.bucket, range)} · ${formatCount(peak.visitors)}` : "–"
+        peak && peak.visitors > 0 ? `${bucketLabel(peak.bucket, info.unit)} · ${formatCount(peak.visitors)}` : "–"
       ),
       FootStat("Identified people", formatCount(stats.totals.people)),
       FootStat("Top source", topSource?.name ?? "Direct")
@@ -167,10 +165,11 @@ const HeroCard = (h: H, stats: Stats, range: Range) => {
 
 const RevenueChart = (h: H, series: ReadonlyArray<RevenuePoint>, currency: string, range: Range) => {
   const max = Math.max(1, ...series.map((point) => point.amount))
+  const unit = rangeInfo(range).unit
   return h.div
-    .class("flex h-24 items-end gap-[3px] bg-[linear-gradient(var(--color-grid)_1px,transparent_1px)] bg-size-[100%_25%]")
+    .class("flex h-24 items-end", barGap(series.length), "bg-[linear-gradient(var(--color-grid)_1px,transparent_1px)] bg-size-[100%_25%]")
     .attr("role", "img")
-    .attr("aria-label", `Revenue per ${rangeInfo(range).unit}`)
+    .attr("aria-label", `Revenue per ${unit}`)
     .children(
       ...series.map((point, index) =>
         h.div
@@ -180,7 +179,7 @@ const RevenueChart = (h: H, series: ReadonlyArray<RevenuePoint>, currency: strin
             "after:pointer-events-none after:absolute after:bottom-[calc(100%+8px)] after:z-10 after:hidden after:rounded-md after:bg-ink after:px-2.5 after:py-1 after:text-xs after:whitespace-nowrap after:text-page after:content-[attr(data-tip)] hover:after:block",
             index === 0 ? "after:left-0" : index === series.length - 1 ? "after:right-0" : "after:left-1/2 after:-translate-x-1/2"
           )
-          .attr("data-tip", `${bucketLabel(point.bucket, range)} · ${formatMoney(point.amount, currency)}`)
+          .attr("data-tip", `${bucketLabel(point.bucket, unit)} · ${formatMoney(point.amount, currency)}`)
           .children(
             h.div
               .class("min-h-[3px] w-full max-w-9 rounded-t-[4px] rounded-b-[2px]", point.amount <= 0 ? "bg-mark-empty" : "bg-good")
@@ -209,7 +208,7 @@ const RevenuePanel = (h: H, revenue: Revenue, range: Range) => {
             .class("inline-flex h-[26px] items-center rounded-full px-2.5 text-[13px] font-semibold tabular-nums", changeTone[change.direction].pill)
             .children(change.short)
         ),
-        h.span.class("text-sm text-ink-2").children(others.length === 0 ? `over ${rangeInfo(range).phrase}` : `plus ${formatRevenue(others)}`)
+        h.span.class("text-sm text-ink-2").children(others.length === 0 ? rangeInfo(range).over : `plus ${formatRevenue(others)}`)
       ),
       RevenueChart(h, revenue.series, currency, range),
       h.div.class("grid gap-3 border-t border-line pt-4 sm:grid-cols-3 sm:gap-0").children(
@@ -243,19 +242,19 @@ const RevenuePanel = (h: H, revenue: Revenue, range: Range) => {
 
 const Summary = (h: H, stats: Stats, range: Range, domain: string) => {
   const { totals, breakdowns } = stats
-  const phrase = rangeInfo(range).phrase
+  const over = rangeInfo(range).over
   const topEvent = breakdowns.events[0]
   const topSource = breakdowns.referrers.find((row) => row.name !== "Direct / none")
   const topCountry = breakdowns.countries.find((row) => row.name !== "Unknown")
   const strong = (text: string) => h.strong.class("font-semibold text-ink").children(text)
   const sentence = totals.pageviews === 0 && totals.events === 0
-    ? [`Nothing came in from ${domain} in ${phrase}. The info button in the top bar has the script to add.`]
+    ? [`Nothing came in from ${domain} ${over}. The info button in the top bar has the script to add.`]
     : [
       `${domain} had `,
       strong(`${formatCount(totals.visitors)} visitors`),
       " across ",
       strong(`${formatCount(totals.visits)} visits`),
-      ` in ${phrase}, staying ${formatDuration(totals.duration)} on average.`,
+      ` ${over}, staying ${formatDuration(totals.duration)} on average.`,
       topEvent !== undefined && " ",
       topEvent !== undefined && strong(topEvent.name),
       topEvent !== undefined && ` was the top event, sent ${formatCount(topEvent.count)} times.`,

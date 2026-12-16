@@ -2,8 +2,9 @@ import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiGroup } from "effect/http-api"
 import { isCurrency } from "./money.ts"
 
-export const Range = Schema.Literals(["24h", "7d", "30d", "90d"])
-export type Range = typeof Range.Type
+import { Range } from "./range.ts"
+
+export { Range }
 
 export const SiteId = Schema.String.check(
   Schema.isPattern(/^[a-z0-9][a-z0-9-]{0,62}$/)

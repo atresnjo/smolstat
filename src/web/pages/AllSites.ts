@@ -21,6 +21,8 @@ import {
   Icon,
   Panel,
   percentChange,
+  barGap,
+  capitalize,
   rangeInfo,
   timeAgo
 } from "../ui.ts"
@@ -169,7 +171,7 @@ const LiveDot = (h: H, live: number) =>
 
 const Sparkline = (h: H, summary: SiteSummary) => {
   const max = Math.max(1, ...summary.series.map((point) => point.visitors))
-  return h.div.class("flex h-12 items-end gap-[2px]").attr("aria-hidden", "true").children(
+  return h.div.class("flex h-12 items-end", summary.series.length <= 48 ? "gap-[2px]" : barGap(summary.series.length)).attr("aria-hidden", "true").children(
     ...summary.series.map((point) =>
       h.div
         .key(point.bucket)
@@ -240,7 +242,7 @@ const Totals = (h: H, summaries: ReadonlyArray<SiteSummary>, range: Range) => {
   return Panel(h, {
     icon: "grid",
     title: `${summaries.length} ${summaries.length === 1 ? "site" : "sites"}`,
-    aside: `Over ${rangeInfo(range).phrase}`,
+    aside: capitalize(rangeInfo(range).over),
     bodyClass: "grid gap-4 px-5 py-4 sm:grid-cols-4 sm:gap-0"
   }).children(
     Stat("Visitors", formatCount(sum((s) => s.totals.visitors)), ChangePill(h, sum((s) => s.totals.visitors), sum((s) => s.previous.visitors))),
