@@ -1,6 +1,6 @@
 import { Command, Component, Router, UiSchema, type View as UiView } from "@effect/ui"
 import { Html } from "@effect/ui/html"
-import { Dialog, Input, Tabs, ToggleGroup, Tooltip } from "@effect/ui-kit"
+import { Dialog, Input, Tabs, Tooltip } from "@effect/ui-kit"
 import { Effect, Layer, Match, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
 import { Range, Site, SiteId } from "../shared/Api.ts"
@@ -12,7 +12,8 @@ import { Overview } from "./pages/Overview.ts"
 import { People } from "./pages/People.ts"
 import { ApiClient, AuthTag, GetToken, ListSites, SitesTag } from "./queries.ts"
 import { DashboardRoute, View } from "./routes.ts"
-import { cls, Icon, Logo, rangeInfo, ranges } from "./ui.ts"
+import { RangePicker } from "./RangePicker.ts"
+import { cls, Icon, Logo, rangeInfo } from "./ui.ts"
 
 // The App navigates; the new route comes back through its Router subscription.
 const Navigation = Router.navigable(DashboardRoute)
@@ -148,7 +149,6 @@ export class SignOut extends Command.Service<SignOut>()("smolstat/SignOut", {
 
 const isSiteId = Schema.is(SiteId)
 const isView = Schema.is(View)
-const isRange = Schema.is(Range)
 
 const AppDef = Html.component({
   name: "App",
@@ -214,13 +214,13 @@ const open = (view: View, search: { readonly site?: string | undefined; readonly
 
 const subtitle = (view: View, domain: string, range: Range) =>
   view === "Sites"
-    ? `Every site and what it makes over ${rangeInfo(range).phrase}`
+    ? `Every site and what it makes ${rangeInfo(range).over}`
     : view === "Overview"
-    ? `Visitors and events for ${domain} over ${rangeInfo(range).phrase}`
+    ? `Visitors and events for ${domain} ${rangeInfo(range).over}`
     : view === "Live"
     ? `Who is on ${domain} right now, as it happens`
     : view === "Events"
-    ? `Every event from ${domain} over ${rangeInfo(range).phrase}, newest first`
+    ? `Every event from ${domain} ${rangeInfo(range).over}, newest first`
     : `People you identified on ${domain}`
 
 // Kit controls
@@ -563,23 +563,7 @@ const PageHead = (h: H, view: View, range: Range, selected: Site) =>
       h.p.class("mt-1.5 text-[17px] text-ink-2").children(subtitle(view, selected.domain, range))
     ),
     (view === "Sites" || view === "Overview" || view === "Events") &&
-      ToggleGroup(h, {
-        key: "range",
-        props: { value: [range], items: ranges.map(([range]) => ({ value: range })) },
-        // Pressing the pressed range asks for none; the range stays.
-        onEmit: ({ value }) => {
-          const range = value[0]
-          return range !== undefined && isRange(range) ? AppMessage.ClickedRange({ range }) : undefined
-        },
-        view: (toggleGroup) =>
-          toggleGroup.root(h.div.class(cls.segmentedGroup).attr("aria-label", "Time range")).children(
-            ...ranges.map(([value, info]) =>
-              toggleGroup
-                .item({ element: h.button.attr("type", "button").class(cls.segment(range === value)), value })
-                .children(Icon(h, info.icon, "size-4"), info.label)
-            )
-          )
-      })
+      RangePicker(h, { props: { range }, onEmit: { Picked: ({ range }) => AppMessage.ClickedRange({ range }) } })
   )
 
 // A server without sites has nothing else to show, so the form is the page.

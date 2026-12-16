@@ -25,7 +25,10 @@ import { Stripe } from "./Stripe.ts"
 import { siteSummaries } from "./Summary.ts"
 
 const site = Schema.String.annotate({ description: "Site id, from list_sites" })
-const range = Range.annotate({ description: "Time window ending now: 24h, 7d, 30d or 90d" })
+const range = Range.annotate({
+  description:
+    "Time window: 30m, 1h, 24h, today, yesterday, Nd for the last N days (7d, 30d, 90d…), 3mo, 6mo, 12mo, mtd (month to date), lastmonth, ytd (year to date), lastyear, or a custom YYYY-MM-DD~YYYY-MM-DD with both days included. Days are UTC."
+})
 const failure = Schema.Union([SiteNotFound, PersonNotFound])
 
 const ListSites = Tool.make("list_sites", {

@@ -18,36 +18,15 @@ import {
   type Stats,
   type Totals
 } from "../shared/Api.ts"
+import { bucketsOf, resolve, type Window } from "../shared/range.ts"
 import { Db } from "./db/Db.ts"
 import { events, profiles, rollups, sessions } from "./db/schema.ts"
 import { day, dayKey, floorDay, Rollups, sessionColumns } from "./Rollups.ts"
 import { Payments } from "./Payments.ts"
 import { Sites } from "./Sites.ts"
 
-const hour = 3_600_000
-
-interface RangeSpec {
-  readonly span: number
-  readonly step: number
-  readonly format: string
-  readonly key: (d: Date) => string
-}
-
-const dayLabel = (d: Date) => d.toISOString().slice(0, 10)
-
-export const ranges = {
-  "24h": { span: day, step: hour, format: "%Y-%m-%dT%H:00", key: (d) => `${d.toISOString().slice(0, 13)}:00` },
-  "7d": { span: 7 * day, step: day, format: "%Y-%m-%d", key: dayLabel },
-  "30d": { span: 30 * day, step: day, format: "%Y-%m-%d", key: dayLabel },
-  "90d": { span: 90 * day, step: day, format: "%Y-%m-%d", key: dayLabel }
-} satisfies Record<Range, RangeSpec>
-
-// The window a range covers: whole buckets ending with the current one.
-export const window = (range: Range, now = Date.now()) => {
-  const spec = ranges[range]
-  const since = Math.floor((now - spec.span) / spec.step) * spec.step + spec.step
-  return { spec, since, until: now + 1 }
-}
+// The window a range covers now.
+export const window = (range: Range, now = Date.now()): Window => resolve(range, now)
 
 export interface FunnelStep {
   readonly step: string
@@ -200,11 +179,11 @@ export class Analytics extends Context.Service<Analytics, {
         return [...merged.values()].sort((a, b) => b.visitors - a.visitors || b.count - a.count).slice(0, limit)
       })
 
-      const seriesBetween = Effect.fnUntraced(function* (siteId: string, range: Range, from: number, to: number, rolledUntil: number) {
-        const spec = ranges[range]
-        const bucket = sql<string>`strftime(${spec.format}, ${sessions.startTs} / 1000, 'unixepoch')`
-        // Hourly buckets always come from live sessions.
-        const { live, rolled } = range === "24h" ? { live: [[from, to]] as const, rolled: undefined } : split(from, to, rolledUntil)
+      const seriesBetween = Effect.fnUntraced(function* (siteId: string, win: Window, rolledUntil: number) {
+        const { since: from, until: to, step } = win
+        const bucket = sql<string>`strftime(${step.format}, ${sessions.startTs} / 1000, 'unixepoch')`
+        // Minute and hour buckets always come from live sessions.
+        const { live, rolled } = step.unit !== "day" ? { live: [[from, to]] as const, rolled: undefined } : split(from, to, rolledUntil)
         const parts = yield* Effect.all([
           ...live.map(([a, b]) =>
             db
@@ -219,18 +198,19 @@ export class Analytics extends Context.Service<Analytics, {
                 where site_id = ${siteId} and dimension = '_totals' and day >= ${rolled[0]} and day < ${rolled[1]}`)]
             : [])
         ])
-        return fillSeries(parts.flat(), from, to, spec)
+        return fillSeries(parts.flat(), win)
       })
 
       const stats = Effect.fn("Analytics.stats")(function* (siteId: string, range: Range) {
         yield* requireSite(siteId)
-        const { spec, since, until } = window(range)
+        const win = window(range)
+        const { since, until, previous: before } = win
         const rolledUntil = yield* rollups_.rolledUntil(siteId)
         const top = (dimension: Dimension) => dimensionBetween(siteId, since, until, rolledUntil, dimension, 10)
         const [totals, previous, series, breakdowns] = yield* Effect.all([
           totalsBetween(siteId, since, until, rolledUntil),
-          totalsBetween(siteId, since - spec.span, since, rolledUntil),
-          seriesBetween(siteId, range, since, until, rolledUntil),
+          totalsBetween(siteId, before.since, before.until, rolledUntil),
+          seriesBetween(siteId, win, rolledUntil),
           Effect.all({
             pages: top("pages"),
             entryPages: top("entryPages"),
@@ -252,12 +232,13 @@ export class Analytics extends Context.Service<Analytics, {
 
       const headline = Effect.fn("Analytics.headline")(function* (siteId: string, range: Range) {
         yield* requireSite(siteId)
-        const { spec, since, until } = window(range)
+        const win = window(range)
+        const { since, until, previous: before } = win
         const rolledUntil = yield* rollups_.rolledUntil(siteId)
         const [totals, previous, series] = yield* Effect.all([
           totalsBetween(siteId, since, until, rolledUntil),
-          totalsBetween(siteId, since - spec.span, since, rolledUntil),
-          seriesBetween(siteId, range, since, until, rolledUntil)
+          totalsBetween(siteId, before.since, before.until, rolledUntil),
+          seriesBetween(siteId, win, rolledUntil)
         ]).pipe(Effect.orDie)
         return { totals, previous, series }
       })
@@ -270,11 +251,12 @@ export class Analytics extends Context.Service<Analytics, {
       })
 
       const eventWhere = (siteId: string, filters: EventFilters) => {
-        const { since } = window(filters.range)
+        const { since, until } = window(filters.range)
         const prop = filters.prop ? parseProp(filters.prop) : undefined
         return and(
           eq(events.siteId, siteId),
           gte(events.ts, since),
+          lt(events.ts, until),
           filters.name ? eq(events.name, filters.name) : undefined,
           filters.country ? eq(events.country, filters.country) : undefined,
           filters.browser ? eq(events.browser, filters.browser) : undefined,
@@ -363,11 +345,13 @@ export class Analytics extends Context.Service<Analytics, {
 
       const properties = Effect.fn("Analytics.properties")(function* (siteId: string, range: Range, event: string) {
         yield* requireSite(siteId)
-        const { since } = window(range)
+        const { since, until } = window(range)
         const found = yield* db
           .select({ props: events.props })
           .from(events)
-          .where(and(eq(events.siteId, siteId), eq(events.name, event), gte(events.ts, since), isNotNull(events.props)))
+          .where(
+            and(eq(events.siteId, siteId), eq(events.name, event), gte(events.ts, since), lt(events.ts, until), isNotNull(events.props))
+          )
           .orderBy(desc(events.ts))
           .limit(5000)
           .pipe(Effect.orDie)
@@ -389,7 +373,7 @@ export class Analytics extends Context.Service<Analytics, {
       // is the identified user when there is one, else the anonymous visitor.
       const funnel = Effect.fn("Analytics.funnel")(function* (siteId: string, range: Range, steps: ReadonlyArray<string>) {
         yield* requireSite(siteId)
-        const { since } = window(range)
+        const { since, until } = window(range)
         const personKey = sql`coalesce(${events.userId}, ${events.visitor})`
         const matches = (step: string) => {
           const [name, path] = step.startsWith("pageview:") ? ["pageview", step.slice("pageview:".length)] : [step, undefined]
@@ -400,11 +384,11 @@ export class Analytics extends Context.Service<Analytics, {
         for (const [index, step] of steps.entries()) {
           const current = previous === undefined
             ? sql`select ${personKey} as person, min(${events.ts}) as ts from ${events}
-                  where ${events.siteId} = ${siteId} and ${events.ts} >= ${since} and ${matches(step)}
+                  where ${events.siteId} = ${siteId} and ${events.ts} >= ${since} and ${events.ts} < ${until} and ${matches(step)}
                   group by person`
             : sql`select ${personKey} as person, min(${events.ts}) as ts from ${events}
                   join (${previous}) as prev on prev.person = ${personKey} and ${events.ts} > prev.ts
-                  where ${events.siteId} = ${siteId} and ${events.ts} >= ${since} and ${matches(step)}
+                  where ${events.siteId} = ${siteId} and ${events.ts} >= ${since} and ${events.ts} < ${until} and ${matches(step)}
                   group by person`
           const counted = yield* db.get<{ n: number }>(sql`select count(*) as n from (${current})`).pipe(Effect.orDie)
           results.push({ step, visitors: counted?.n ?? 0 })
@@ -493,18 +477,10 @@ const parseProp = (input: string) => {
 const escapeLike = (input: string) => input.replace(/[%_]/g, "")
 
 // Every bucket in the range gets a point, so the chart shows quiet hours as zero.
-const fillSeries = (
-  found: ReadonlyArray<{ bucket: string; visitors: number; pageviews: number }>,
-  since: number,
-  until: number,
-  spec: RangeSpec
-): Array<Point> => {
+const fillSeries = (found: ReadonlyArray<{ bucket: string; visitors: number; pageviews: number }>, win: Window): Array<Point> => {
   const byBucket = new Map(found.map((point) => [point.bucket, point]))
-  const points: Array<Point> = []
-  for (let ts = since; ts < until; ts += spec.step) {
-    const bucket = spec.key(new Date(ts))
+  return bucketsOf(win).map((bucket) => {
     const point = byBucket.get(bucket)
-    points.push({ bucket, visitors: point?.visitors ?? 0, pageviews: point?.pageviews ?? 0 })
-  }
-  return points
+    return { bucket, visitors: point?.visitors ?? 0, pageviews: point?.pageviews ?? 0 }
+  })
 }

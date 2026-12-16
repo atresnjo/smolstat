@@ -22,6 +22,8 @@ const icons = {
   calendar: Hugeicons.Calendar03Icon,
   plus: Hugeicons.Add01Icon,
   "chevron-down": Hugeicons.ArrowDown01Icon,
+  "chevron-left": Hugeicons.ArrowLeft01Icon,
+  "chevron-right": Hugeicons.ArrowRight01Icon,
   search: Hugeicons.Search01Icon,
   x: Hugeicons.Cancel01Icon,
   info: Hugeicons.InformationCircleIcon,

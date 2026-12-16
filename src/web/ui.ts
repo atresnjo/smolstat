@@ -3,8 +3,9 @@
 import type { View } from "@effect/ui"
 import { ToggleGroup } from "@effect/ui-kit"
 import type { Html } from "@effect/ui/html"
-import type { Money, Range } from "../shared/Api.ts"
+import type { Money } from "../shared/Api.ts"
 import { formatMoney } from "../shared/money.ts"
+import { describe, type Range, type RangeLabel, resolve } from "../shared/range.ts"
 import logo from "./favicon.svg"
 
 type H<M> = Html.H<M>
@@ -90,22 +91,24 @@ export const changeTone = {
   flat: { pill: "bg-flat-soft text-ink-2", text: "text-ink-3" }
 } as const
 
-export interface RangeInfo {
-  readonly label: string
-  readonly icon: string
-  readonly phrase: string
+export interface RangeInfo extends RangeLabel {
+  // the chart's bucket: minute, hour or day
   readonly unit: string
 }
 
-export const ranges: ReadonlyArray<readonly [Range, RangeInfo]> = [
-  ["24h", { label: "24h", icon: "clock", phrase: "the last 24 hours", unit: "hour" }],
-  ["7d", { label: "7 days", icon: "calendar", phrase: "the last 7 days", unit: "day" }],
-  ["30d", { label: "30 days", icon: "calendar", phrase: "the last 30 days", unit: "day" }],
-  ["90d", { label: "90 days", icon: "calendar", phrase: "the last 90 days", unit: "day" }]
-]
+export const rangeInfo = (range: Range): RangeInfo => ({ ...describe(range), unit: resolve(range).step.unit })
 
-const fallbackRange: RangeInfo = { label: "7 days", icon: "calendar", phrase: "the last 7 days", unit: "day" }
-export const rangeInfo = (range: Range): RangeInfo => ranges.find(([r]) => r === range)?.[1] ?? fallbackRange
+// A chart bucket's name: "3 PM", "3:05 PM" or "Dec 16". Hours and minutes
+// show in local time, days in UTC like the rollups.
+export const bucketLabel = (bucket: string, unit: string) =>
+  unit === "day"
+    ? new Date(`${bucket}T00:00:00Z`).toLocaleDateString("en", { month: "short", day: "numeric", timeZone: "UTC" })
+    : new Date(`${bucket}:00Z`).toLocaleTimeString("en", unit === "minute" ? { hour: "numeric", minute: "2-digit" } : { hour: "numeric" })
+
+export const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
+
+// The gap between chart bars, smaller as they get more.
+export const barGap = (count: number) => (count <= 48 ? "gap-[3px]" : count <= 120 ? "gap-px" : "gap-0")
 
 // Class lists used in more than one place.
 
