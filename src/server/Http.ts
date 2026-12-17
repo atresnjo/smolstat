@@ -159,7 +159,9 @@ const RevenueCatHandlers = HttpApiBuilder.group(
       status: ({ request }) => revenueCat.status(originOf(request)),
       connect: ({ request }) => revenueCat.connect(originOf(request)),
       disconnect: ({ request }) => revenueCat.disconnect(originOf(request)),
-      routes: ({ payload, request }) => revenueCat.setRoutes(payload.routes, payload.fallback, originOf(request))
+      routes: ({ payload, request }) => revenueCat.setRoutes(payload.routes, payload.fallback, originOf(request)),
+      addKey: ({ payload, request }) => revenueCat.addKey(payload.key, originOf(request)),
+      removeProject: ({ payload, request }) => revenueCat.removeProject(payload.project, originOf(request))
     })
   })
 )
