@@ -17,7 +17,7 @@ import { Config, Context, Data, Effect, Layer, Option, Predicate, Ref, Schedule,
 import { type Site, type StripeAccount, StripeConnectFailed, type StripeRoute, type StripeStatus } from "../shared/Api.ts"
 import { Db } from "./db/Db.ts"
 import { payments, settings } from "./db/schema.ts"
-import { Payments, type StripePayment, toMoney } from "./Payments.ts"
+import { type ImportedPayment, Payments, toMoney } from "./Payments.ts"
 import { Sites } from "./Sites.ts"
 
 // Requests and webhook payloads use this version, so the fields read below
@@ -28,7 +28,8 @@ const importDays = 90
 const syncEvery = "15 minutes"
 
 // Each account is a settings row, `stripe_account:<id>`, holding a Connection.
-const accountPrefix = "stripe_account:"
+export const stripeAccountPrefix = "stripe_account:"
+const accountPrefix = stripeAccountPrefix
 // product id → site id, and the fallback site, across every account
 const routesKey = "stripe_routes"
 
@@ -474,7 +475,7 @@ export class Stripe extends Context.Service<Stripe, {
       const save = Effect.fnUntraced(function* (charge: Charge, lookups: Lookups, routing: Routing, siteList: ReadonlyArray<Site>) {
         if (charge.status !== "succeeded") return false
         const facts = yield* describe(charge, lookups)
-        const payment: StripePayment = {
+        const payment: ImportedPayment = {
           siteId: routeCharge(facts, routing, siteList),
           id: charge.id,
           ts: charge.created * 1000,
@@ -488,7 +489,7 @@ export class Stripe extends Context.Service<Stripe, {
           domain: facts.domain,
           siteHint: facts.siteHint
         }
-        yield* payments_.saveStripe(payment)
+        yield* payments_.saveImported("stripe", payment)
         return true
       })
 

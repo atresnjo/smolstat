@@ -11,6 +11,7 @@ import {
   PeoplePage,
   Range,
   Revenue,
+  RevenueCatStatus,
   Site,
   SiteNotFound,
   SiteSummary,
@@ -22,6 +23,7 @@ export const SitesTag = Query.Tag("sites")
 // Connecting Stripe, changing its routes and syncing invalidate these.
 export const StripeTag = Query.Tag("stripe")
 export const RevenueTag = Query.Tag("revenue")
+export const RevenueCatTag = Query.Tag("revenuecat")
 // Signing in, signing out and creating the account invalidate it.
 export const AuthTag = Query.Tag("auth")
 
@@ -153,6 +155,24 @@ export class GetStripe extends Query.Service<GetStripe>()("smolstat/GetStripe", 
     Effect.gen(function* () {
       const client = yield* ApiClient
       return () => client.stripe.status().pipe(Effect.orDie)
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
+// The RevenueCat webhook. Polled while the all-sites view shows, so a test
+// event sent from RevenueCat's dashboard shows up.
+export class GetRevenueCat extends Query.Service<GetRevenueCat>()("smolstat/GetRevenueCat", {
+  args: {},
+  success: RevenueCatStatus,
+  error: Schema.Never,
+  staleTime: "3 seconds",
+  refetchInterval: "5 seconds",
+  tags: [RevenueCatTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return () => client.revenuecat.status().pipe(Effect.orDie)
     })
   ).pipe(Layer.provide(ApiClient.layer))
 }

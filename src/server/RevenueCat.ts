@@ -1,0 +1,379 @@
+// RevenueCat's webhook: every RevenueCat project posts its purchases,
+// renewals and refunds to /api/revenuecat/webhook with an Authorization
+// header smolstat made. RevenueCat has no API to list past transactions, so
+// what it sent before the webhook was added stays out.
+//
+// A purchase is recorded in USD, RevenueCat's `price`, so one app's revenue
+// stays one number across the stores' many local currencies. It is what the
+// customer paid: RevenueCat sends the store's commission and the tax only as
+// estimated percentages of it, as Stripe's charges are before Stripe's fees.
+//
+// A refund comes as a CANCELLATION whose reason is CUSTOMER_SUPPORT, with a
+// negative price. RevenueCat sends it only when a subscription's latest
+// period is refunded, so refunds of earlier periods don't show. Retries
+// resend an event with the same id; recording a transaction again replaces it. Trials and offers that cost nothing, and
+// sandbox purchases, are left out. While Stripe is connected, purchases
+// RevenueCat billed through Stripe (its Stripe and Web Billing stores) are
+// left to the Stripe connection, which sees the same charges.
+//
+// Each purchase is routed to a site, in this order: the site its subscriber's
+// `smolstat_site` (or `site`) attribute names, the site its app is routed to,
+// the fallback site. A purchase nothing routes is kept under no site until a
+// route takes it.
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
+import { and, eq, inArray, like, sql } from "drizzle-orm"
+import { Config, Context, Effect, Layer, Option, Schema, Semaphore } from "effect"
+import { RevenueCatEvent, type RevenueCatRoute, type RevenueCatStatus } from "../shared/Api.ts"
+import { formatMoney, toMajor, toMinor } from "../shared/money.ts"
+import { Db } from "./db/Db.ts"
+import { payments, settings } from "./db/schema.ts"
+import { type ImportedPayment, Payments, toMoney } from "./Payments.ts"
+import { Sites } from "./Sites.ts"
+import { routeCharge, stripeAccountPrefix } from "./Stripe.ts"
+
+const day = 86_400_000
+const currency = "USD"
+export const revenueCatWebhookPath = "/api/revenuecat/webhook"
+
+const keys = {
+  secret: "revenuecat_secret",
+  routes: "revenuecat_routes",
+  // apps seen, with their store
+  apps: "revenuecat_apps",
+  lastEvent: "revenuecat_last_event"
+} as const
+
+// What RevenueCat posts: `{ api_version, event }`. Only the fields read below.
+const Attributes = Schema.Record(Schema.String, Schema.Struct({ value: Schema.optional(Schema.NullOr(Schema.String)) }))
+const optional = <S extends Schema.Top>(schema: S) => Schema.optional(Schema.NullOr(schema))
+const Event = Schema.Struct({
+  id: optional(Schema.String),
+  type: Schema.String,
+  app_id: optional(Schema.String),
+  app_user_id: optional(Schema.String),
+  original_app_user_id: optional(Schema.String),
+  aliases: optional(Schema.Array(Schema.String)),
+  product_id: optional(Schema.String),
+  transaction_id: optional(Schema.String),
+  // USD; 0 for a free trial, negative on a refund
+  price: optional(Schema.Number),
+  purchased_at_ms: optional(Schema.Number),
+  event_timestamp_ms: optional(Schema.Number),
+  // SANDBOX or PRODUCTION
+  environment: optional(Schema.String),
+  store: optional(Schema.String),
+  cancel_reason: optional(Schema.String),
+  subscriber_attributes: optional(Attributes)
+})
+export type Event = typeof Event.Type
+const decodeBody = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({ event: Event })))
+
+// The value RevenueCat sends as the Authorization header is the one pasted in
+// its dashboard, `Bearer <secret>`. A value pasted without "Bearer " passes too.
+export const authorized = (secret: string, header: string | undefined) => {
+  if (header === undefined) return false
+  const given = header.trim().replace(/^Bearer\s+/i, "")
+  const digest = (text: string) => createHash("sha256").update(text).digest()
+  return timingSafeEqual(digest(given), digest(secret))
+}
+
+// What an event asks for. Amounts in USD cents.
+export type Action =
+  | {
+    readonly _tag: "Record"
+    readonly id: string
+    readonly ts: number
+    readonly amount: number
+    readonly userId: string | null
+    readonly email: string | null
+    readonly product: string | null
+    readonly app: string | null
+    readonly siteHint: string | null
+  }
+  // a refund of the purchase with this transaction id; `amount` null for all of it
+  | { readonly _tag: "Refund"; readonly id: string; readonly amount: number | null }
+  | { readonly _tag: "Unrefund"; readonly id: string }
+  | { readonly _tag: "Skip"; readonly reason: string }
+
+const paid = new Set(["INITIAL_PURCHASE", "RENEWAL", "NON_RENEWING_PURCHASE"])
+// Stores whose charges land in the developer's Stripe account.
+const billedByStripe = new Set(["STRIPE", "RC_BILLING"])
+
+// Users RevenueCat made up before the app logged anyone in.
+const isAnonymous = (id: string) => id.startsWith("$RCAnonymousID:")
+
+const attribute = (event: Event, name: string) => {
+  const value = event.subscriber_attributes?.[name]?.value?.trim()
+  return value === undefined || value === "" ? null : value
+}
+
+export const interpret = (event: Event, now: number, stripeConnected: boolean): Action => {
+  if (event.type === "TEST") return { _tag: "Skip", reason: "Test event: the webhook works" }
+  // Test Store purchases are sandbox data too, whatever the environment says.
+  if (event.environment === "SANDBOX" || event.store === "TEST_STORE") return { _tag: "Skip", reason: "Skipped: sandbox" }
+  if (stripeConnected && event.store !== null && event.store !== undefined && billedByStripe.has(event.store)) {
+    return { _tag: "Skip", reason: "Skipped: billed through Stripe, which the Stripe connection counts" }
+  }
+  const id = event.transaction_id ?? null
+  if (event.type === "CANCELLATION" && event.cancel_reason === "CUSTOMER_SUPPORT") {
+    if (id === null) return { _tag: "Skip", reason: "Skipped: a refund without a transaction id" }
+    const price = event.price ?? null
+    return { _tag: "Refund", id, amount: price === null || price === 0 ? null : toMinor(Math.abs(price), currency) }
+  }
+  if (event.type === "REFUND_REVERSED") {
+    return id === null ? { _tag: "Skip", reason: "Skipped: no transaction id" } : { _tag: "Unrefund", id }
+  }
+  if (!paid.has(event.type)) return { _tag: "Skip", reason: "Nothing to record" }
+  const price = event.price ?? null
+  if (price === null) return { _tag: "Skip", reason: "Skipped: no price" }
+  if (price <= 0) return { _tag: "Skip", reason: "Skipped: free (a trial or an offer)" }
+  const transaction = id ?? event.id ?? null
+  if (transaction === null) return { _tag: "Skip", reason: "Skipped: no transaction id" }
+  const userId = [event.app_user_id, event.original_app_user_id, ...(event.aliases ?? [])]
+    .find((candidate) => candidate !== null && candidate !== undefined && candidate !== "" && !isAnonymous(candidate)) ?? null
+  const email = attribute(event, "$email")
+  return {
+    _tag: "Record",
+    id: transaction,
+    ts: event.purchased_at_ms ?? event.event_timestamp_ms ?? now,
+    amount: toMinor(price, currency),
+    userId,
+    email: email === null ? null : email.toLowerCase(),
+    product: event.product_id ?? null,
+    app: event.app_id ?? null,
+    siteHint: attribute(event, "smolstat_site") ?? attribute(event, "site")
+  }
+}
+
+const RoutingJson = Schema.fromJsonString(Schema.Struct({
+  apps: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+  fallback: Schema.NullOr(Schema.String)
+}))
+const decodeRouting = Schema.decodeUnknownOption(RoutingJson)
+const encodeRouting = Schema.encodeSync(RoutingJson)
+const AppsJson = Schema.fromJsonString(Schema.Array(Schema.Tuple([Schema.String, Schema.NullOr(Schema.String)])))
+const decodeApps = Schema.decodeUnknownOption(AppsJson)
+const encodeApps = Schema.encodeSync(AppsJson)
+const LastEventJson = Schema.fromJsonString(RevenueCatEvent)
+const decodeLastEvent = Schema.decodeUnknownOption(LastEventJson)
+const encodeLastEvent = Schema.encodeSync(LastEventJson)
+
+export type RevenueCatRejection = "notConnected" | "unauthorized" | "badBody"
+
+export class RevenueCat extends Context.Service<RevenueCat, {
+  // `origin` is where the browser reached this server, for the webhook URL.
+  readonly status: (origin: string) => Effect.Effect<RevenueCatStatus>
+  readonly connect: (origin: string) => Effect.Effect<RevenueCatStatus>
+  readonly disconnect: (origin: string) => Effect.Effect<RevenueCatStatus>
+  readonly setRoutes: (
+    routes: ReadonlyArray<{ readonly app: string; readonly site: string | null }>,
+    fallback: string | null,
+    origin: string
+  ) => Effect.Effect<RevenueCatStatus>
+  // Takes a webhook call: the raw body and its Authorization header.
+  readonly webhook: (body: string, authorization: string | undefined) => Effect.Effect<void, RevenueCatRejection>
+}>()("smolstat/RevenueCat") {
+  static readonly layer = Layer.effect(
+    RevenueCat,
+    Effect.gen(function* () {
+      const db = yield* Db
+      const sites = yield* Sites
+      const payments_ = yield* Payments
+      const publicUrl = yield* Config.option(Config.String("PUBLIC_URL"))
+      // One event at a time, so the apps list isn't written over by another.
+      const lock = yield* Semaphore.make(1)
+
+      const read = Effect.fnUntraced(function* () {
+        const rows = yield* db.select().from(settings).where(inArray(settings.key, Object.values(keys))).pipe(Effect.orDie)
+        return new Map(rows.map((row) => [row.key, row.value]))
+      })
+      const write = (values: ReadonlyArray<readonly [string, string]>) =>
+        db
+          .insert(settings)
+          .values(values.map(([key, value]) => ({ key, value })))
+          .onConflictDoUpdate({ target: settings.key, set: { value: sql`excluded.value` } })
+          .pipe(Effect.asVoid, Effect.orDie)
+      const forget = (names: ReadonlyArray<string>) => db.delete(settings).where(inArray(settings.key, [...names])).pipe(Effect.asVoid, Effect.orDie)
+
+      const routingOf = (stored: ReadonlyMap<string, string>) =>
+        Option.match(decodeRouting(stored.get(keys.routes) ?? ""), {
+          onNone: () => ({ products: new Map<string, string>(), fallback: null }),
+          onSome: (parsed) => ({ products: new Map(parsed.apps), fallback: parsed.fallback })
+        })
+      const appsOf = (stored: ReadonlyMap<string, string>) =>
+        new Map(Option.getOrElse(decodeApps(stored.get(keys.apps) ?? ""), (): ReadonlyArray<readonly [string, string | null]> => []))
+
+      const status = Effect.fnUntraced(function* (origin: string) {
+        const stored = yield* read()
+        const secret = stored.get(keys.secret)
+        const routing = routingOf(stored)
+        const since = Date.now() - 30 * day
+        const [perApp, unrouted] = yield* Effect.all([
+          db.all<{ product: string | null; currency: string; n: number; minor: number }>(sql`
+            select product, currency, count(*) as n, sum(amount - refunded) as minor from ${payments}
+            where source = 'revenuecat' and ts >= ${since} group by product, currency`),
+          db.all<{ currency: string; n: number; minor: number }>(sql`
+            select currency, count(*) as n, sum(amount - refunded) as minor from ${payments}
+            where source = 'revenuecat' and site_id = '' and ts >= ${since} group by currency`)
+        ]).pipe(Effect.orDie)
+        const apps = appsOf(stored)
+        const ids = new Set([...apps.keys(), ...routing.products.keys(), ...perApp.flatMap((row) => (row.product === null ? [] : [row.product]))])
+        const routes: Array<RevenueCatRoute> = [...ids].map((app) => {
+          const rows = perApp.filter((row) => row.product === app)
+          return {
+            app,
+            store: apps.get(app) ?? null,
+            site: routing.products.get(app) ?? null,
+            payments: rows.reduce((n, row) => n + row.n, 0),
+            revenue: toMoney(rows)
+          }
+        }).sort((a, b) => b.payments - a.payments || a.app.localeCompare(b.app))
+        const base = Option.getOrElse(publicUrl, () => origin).replace(/\/$/, "")
+        return {
+          connected: secret !== undefined,
+          url: `${base}${revenueCatWebhookPath}`,
+          authorization: secret === undefined ? null : `Bearer ${secret}`,
+          lastEvent: Option.getOrNull(decodeLastEvent(stored.get(keys.lastEvent) ?? "")),
+          routes,
+          fallback: routing.fallback,
+          unrouted: { payments: unrouted.reduce((n, row) => n + row.n, 0), revenue: toMoney(unrouted) }
+        } satisfies RevenueCatStatus
+      })
+
+      const connect = Effect.fn("RevenueCat.connect")(function* (origin: string) {
+        yield* write([[keys.secret, `rc_${randomBytes(24).toString("hex")}`]])
+        yield* forget([keys.lastEvent])
+        return yield* status(origin)
+      })
+
+      const disconnect = Effect.fn("RevenueCat.disconnect")(function* (origin: string) {
+        yield* forget([keys.secret, keys.lastEvent])
+        return yield* status(origin)
+      })
+
+      // Re-routes every stored RevenueCat purchase, after the routes change.
+      const reroute = Effect.fnUntraced(function* () {
+        const routing = routingOf(yield* read())
+        const siteList = yield* sites.list
+        const rows = yield* db
+          .select({ id: payments.id, siteId: payments.siteId, product: payments.product, siteHint: payments.siteHint })
+          .from(payments)
+          .where(eq(payments.source, "revenuecat"))
+          .pipe(Effect.orDie)
+        for (const row of rows) {
+          const siteId = routeCharge({ ...row, domain: null }, routing, siteList)
+          if (siteId === row.siteId) continue
+          yield* db
+            .update(payments)
+            .set({ siteId })
+            .where(and(eq(payments.source, "revenuecat"), eq(payments.id, row.id)))
+            .pipe(Effect.orDie)
+        }
+        yield* payments_.linkEmails
+      })
+
+      const setRoutes = Effect.fn("RevenueCat.setRoutes")(function* (
+        routes: ReadonlyArray<{ readonly app: string; readonly site: string | null }>,
+        fallback: string | null,
+        origin: string
+      ) {
+        yield* write([[keys.routes, encodeRouting({
+          apps: routes.flatMap((route) => (route.site === null ? [] : [[route.app, route.site] as const])),
+          fallback
+        })]])
+        yield* reroute()
+        return yield* status(origin)
+      })
+
+      // The stored copy of a purchase, wherever it was routed.
+      const stored = (id: string) =>
+        db
+          .select({ amount: payments.amount, refunded: payments.refunded })
+          .from(payments)
+          .where(and(eq(payments.source, "revenuecat"), eq(payments.id, id)))
+          .limit(1)
+          .pipe(Effect.map((rows) => rows[0]), Effect.orDie)
+
+      const setRefunded = (id: string, refunded: number) =>
+        db
+          .update(payments)
+          .set({ refunded })
+          .where(and(eq(payments.source, "revenuecat"), eq(payments.id, id)))
+          .pipe(Effect.asVoid, Effect.orDie)
+
+      const usd = (minor: number) => formatMoney(toMajor(minor, currency), currency)
+
+      // Carries out what an event asks for, and says what it did.
+      const apply = Effect.fnUntraced(function* (action: Action, routing: ReturnType<typeof routingOf>) {
+        switch (action._tag) {
+          case "Skip":
+            return action.reason
+          case "Record": {
+            const before = yield* stored(action.id)
+            const payment: ImportedPayment = {
+              siteId: routeCharge({ product: action.app, domain: null, siteHint: action.siteHint }, routing, yield* sites.list),
+              id: action.id,
+              ts: action.ts,
+              amount: action.amount,
+              // A purchase sent again keeps its refund.
+              refunded: Math.min(action.amount, before?.refunded ?? 0),
+              currency,
+              userId: action.userId,
+              email: action.email,
+              description: action.product,
+              product: action.app,
+              domain: null,
+              siteHint: action.siteHint
+            }
+            yield* payments_.saveImported("revenuecat", payment)
+            return payment.siteId === "" ? `Recorded ${usd(action.amount)}, not on any site yet` : `Recorded ${usd(action.amount)}`
+          }
+          case "Refund": {
+            const before = yield* stored(action.id)
+            if (before === undefined) return "Skipped: a refund of a purchase smolstat didn't get"
+            const refunded = Math.min(before.amount, action.amount ?? before.amount)
+            yield* setRefunded(action.id, refunded)
+            return `Refunded ${usd(refunded)}`
+          }
+          case "Unrefund": {
+            const before = yield* stored(action.id)
+            if (before === undefined) return "Skipped: a purchase smolstat didn't get"
+            yield* setRefunded(action.id, 0)
+            return `Refund reversed, ${usd(before.amount)} counts again`
+          }
+        }
+      })
+
+      const webhook = Effect.fn("RevenueCat.webhook")(function* (body: string, authorization: string | undefined) {
+        const settingsNow = yield* read()
+        const secret = settingsNow.get(keys.secret)
+        if (secret === undefined) return yield* Effect.fail<RevenueCatRejection>("notConnected")
+        if (!authorized(secret, authorization)) return yield* Effect.fail<RevenueCatRejection>("unauthorized")
+        const event = Option.getOrUndefined(decodeBody(body))?.event
+        if (event === undefined) return yield* Effect.fail<RevenueCatRejection>("badBody")
+        yield* lock.withPermits(1)(Effect.gen(function* () {
+          const latest = yield* read()
+          const now = Date.now()
+          // Any Stripe account connected: its own import counts Stripe-billed purchases.
+          const stripeAccounts = yield* db
+            .select({ key: settings.key })
+            .from(settings)
+            .where(like(settings.key, `${stripeAccountPrefix}%`))
+            .limit(1)
+            .pipe(Effect.orDie)
+          const outcome = yield* apply(interpret(event, now, stripeAccounts.length > 0), routingOf(latest))
+          const apps = appsOf(latest)
+          const app = event.app_id ?? null
+          const changed = app !== null && event.type !== "TEST" && apps.get(app) !== (event.store ?? null)
+          if (changed) apps.set(app, event.store ?? null)
+          yield* write([
+            [keys.lastEvent, encodeLastEvent({ type: event.type, at: now, app, environment: event.environment ?? null, outcome })],
+            ...(changed ? [[keys.apps, encodeApps([...apps])] as const] : [])
+          ])
+        }))
+      })
+
+      return RevenueCat.of({ status, connect, disconnect, setRoutes, webhook })
+    })
+  )
+}

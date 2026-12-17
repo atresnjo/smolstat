@@ -53,7 +53,7 @@ const GetRevenue = Tool.make("get_revenue", {
 }).annotate(Tool.Readonly, true)
 
 const ListPayments = Tool.make("list_payments", {
-  description: "Payments, newest first, with amount, refund, currency, who paid (user id and email), description and source (stripe or api).",
+  description: "Payments, newest first, with amount, refund, currency, who paid (user id and email), description and source (stripe, revenuecat or api).",
   parameters: Schema.Struct({
     site,
     range,

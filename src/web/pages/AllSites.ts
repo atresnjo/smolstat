@@ -1,15 +1,15 @@
 // Every site at once: a card per site with its visitors, trend, revenue and
-// who is on it now, and the server's Stripe accounts, which feed every site's
-// revenue, and the routes that decide which site each charge belongs to.
+// who is on it now, and the server's Stripe accounts and RevenueCat connection,
+// which feed every site's revenue and decide which site each payment belongs to.
 import { Command, Component, UiSchema, type View as UiView } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Dialog, Input } from "@effect/ui-kit"
-import { Effect, Layer, Match, Schema } from "effect"
+import { Effect, Layer, Match, Option, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import type { Money, Range, SiteSummary, StripeAccount, StripeStatus } from "../../shared/Api.ts"
+import type { Money, Range, RevenueCatStatus, SiteSummary, StripeAccount, StripeStatus } from "../../shared/Api.ts"
 import { formatMoney } from "../../shared/money.ts"
 import { Dropdown } from "../Dropdown.ts"
-import { ApiClient, GetStripe, GetSummary, RevenueTag, StripeTag } from "../queries.ts"
+import { ApiClient, GetRevenueCat, GetStripe, GetSummary, RevenueCatTag, RevenueTag, StripeTag } from "../queries.ts"
 import { DashboardRoute } from "../routes.ts"
 import {
   amountIn,
@@ -18,6 +18,7 @@ import {
   EmptyNote,
   formatCount,
   formatRevenue,
+  fullTime,
   Icon,
   Panel,
   percentChange,
@@ -41,6 +42,15 @@ export const AllSitesMessage = UiSchema.TaggedEnum({
   PickedRoutes: { routes: Schema.Array(Schema.Struct({ product: Schema.String, site: Schema.NullOr(Schema.String) })), fallback: Schema.NullOr(Schema.String) },
   ClickedSync: {},
   ClickedDisconnect: { account: Schema.String },
+  ClickedConnectRevenueCat: {},
+  PickedRevenueCatRoutes: {
+    routes: Schema.Array(Schema.Struct({ app: Schema.String, site: Schema.NullOr(Schema.String) })),
+    fallback: Schema.NullOr(Schema.String)
+  },
+  ClickedDisconnectRevenueCat: {},
+  ClickedCopy: { id: Schema.String, text: Schema.String },
+  Copied: { id: Schema.String },
+  ForgotCopied: { id: Schema.String },
   // A command finished; the queries it invalidated bring the news.
   Finished: {}
 })
@@ -115,6 +125,60 @@ export class DisconnectStripe extends Command.Service<DisconnectStripe>()("smols
   ).pipe(Layer.provide(ApiClient.layer))
 }
 
+export class ConnectRevenueCat extends Command.Service<ConnectRevenueCat>()("smolstat/ConnectRevenueCat", {
+  args: {},
+  success: AllSitesMessage,
+  invalidates: () => [RevenueCatTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return () => client.revenuecat.connect().pipe(Effect.ignore, Effect.as(AllSitesMessage.Finished()))
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
+export class SaveRevenueCatRoutes extends Command.Service<SaveRevenueCatRoutes>()("smolstat/SaveRevenueCatRoutes", {
+  args: {
+    routes: Schema.Array(Schema.Struct({ app: Schema.String, site: Schema.NullOr(Schema.String) })),
+    fallback: Schema.NullOr(Schema.String)
+  },
+  success: AllSitesMessage,
+  invalidates: () => [RevenueCatTag, RevenueTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return ({ routes, fallback }) =>
+        client.revenuecat.routes({ payload: { routes, fallback } }).pipe(Effect.ignore, Effect.as(AllSitesMessage.Finished()))
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
+export class DisconnectRevenueCat extends Command.Service<DisconnectRevenueCat>()("smolstat/DisconnectRevenueCat", {
+  args: {},
+  success: AllSitesMessage,
+  invalidates: () => [RevenueCatTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return () => client.revenuecat.disconnect().pipe(Effect.ignore, Effect.as(AllSitesMessage.Finished()))
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
+// Copies a setup value. A browser that refuses leaves the button as it was.
+const CopyText = Command.make("CopyText", { args: { id: Schema.String, text: Schema.String } }, ({ id, text }) =>
+  Effect.tryPromise(() => navigator.clipboard.writeText(text)).pipe(
+    Effect.as<AllSitesMessage | typeof Component.noop>(AllSitesMessage.Copied({ id })),
+    Effect.catch(() => Effect.succeed(Component.noop))
+  ))
+
+// The "Copied" note goes back to "Copy" after a moment.
+const ForgetCopied = Command.make("ForgetCopied", { args: { id: Schema.String } }, ({ id }) =>
+  Effect.sleep("1500 millis").pipe(Effect.as(AllSitesMessage.ForgotCopied({ id }))))
+
 const AllSitesDef = Html.component({
   name: "AllSites",
   props: Schema.Struct({ route: SitesRoute }),
@@ -123,13 +187,17 @@ const AllSitesDef = Html.component({
     key: Schema.String,
     connectError: Schema.NullOr(Schema.String),
     // The account whose Disconnect was clicked once: it takes a second click.
-    confirmDisconnect: Schema.NullOr(Schema.String)
+    confirmDisconnect: Schema.NullOr(Schema.String),
+    confirmDisconnectRevenueCat: Schema.Boolean,
+    // The value just copied, for its button's "Copied".
+    copied: Schema.NullOr(Schema.String)
   }),
   message: AllSitesMessage,
   events: AllSitesEvents,
   queries: {
     summary: { query: GetSummary, args: ({ props }) => ({ range: props.route.search.range }) },
-    stripe: { query: GetStripe, args: () => ({}) }
+    stripe: { query: GetStripe, args: () => ({}) },
+    revenueCat: { query: GetRevenueCat, args: () => ({}) }
   }
 })
 
@@ -372,98 +440,143 @@ const ConnectDialog = (h: H, model: Model, connecting: boolean, label: string, t
       )
   })
 
-const NotConnected = (h: H, model: Model, connecting: boolean) =>
+// The providers not connected yet, each with its button.
+const NotConnected = (h: H, model: Model, show: { readonly stripe: boolean; readonly revenueCat: boolean }, busy: { readonly connecting: boolean; readonly connectingRevenueCat: boolean }) =>
   Panel(h, { icon: "wallet", title: "Revenue", bodyClass: "flex flex-wrap items-center gap-4 px-5 py-4" }).children(
     h.div.class("grid min-w-0 flex-1 gap-1").children(
       h.p.class("font-medium").children("See what each app makes, and who pays"),
       h.p.class("text-[14px] text-ink-2").children(
-        "One read-only key per Stripe account covers every site. Other providers can post to ",
+        "One read-only key per Stripe account, and RevenueCat's webhook for in-app purchases, cover every site. Other providers can post to ",
         h.code.class("font-mono text-[13px]").children("/api/payments/:site"),
         " or call ",
         h.code.class("font-mono text-[13px]").children("smolstat.payment()"),
         "."
       )
     ),
-    ConnectDialog(h, model, connecting, "Connect Stripe")
+    h.div.class("flex flex-wrap items-center gap-2").children(
+      show.stripe && ConnectDialog(h, model, busy.connecting, "Connect Stripe"),
+      show.revenueCat &&
+        h.button
+          .attr("type", "button")
+          .class(show.stripe ? cls.button : cls.primary)
+          .disabled(busy.connectingRevenueCat)
+          .on("click", AllSitesMessage.ClickedConnectRevenueCat())
+          .children(RevenueCatMark(h), busy.connectingRevenueCat ? "Connecting…" : "Connect RevenueCat")
+    )
   )
 
 const siteItems = (summaries: ReadonlyArray<SiteSummary>) => summaries.map((s) => ({ value: s.id, label: s.domain }))
 
-const RoutesTable = (h: H, stripe: StripeStatus, summaries: ReadonlyArray<SiteSummary>) => {
+interface RouteRow {
+  readonly key: string
+  readonly name: string
+  readonly detail: string
+  readonly site: string | null
+  readonly payments: number
+  readonly revenue: ReadonlyArray<Money>
+}
+
+interface RoutesOptions {
+  // keeps the dropdowns of two tables apart
+  readonly id: string
+  readonly from: string
+  readonly noun: readonly [one: string, many: string]
+  readonly autoLabel: string
+  readonly rows: ReadonlyArray<RouteRow>
+  readonly fallback: string | null
+  readonly unrouted: { readonly payments: number; readonly revenue: ReadonlyArray<Money> }
+  // Every route, with the one just picked changed.
+  readonly pick: (routes: ReadonlyArray<{ readonly key: string; readonly site: string | null }>, fallback: string | null) => AllSitesMessage
+}
+
+// Which site each product or app sends its payments to, and where the rest go.
+const RoutesTable = (h: H, options: RoutesOptions, summaries: ReadonlyArray<SiteSummary>) => {
   const th = "border-b border-line px-4 py-2.5 text-left text-xs font-medium tracking-wide text-ink-3 uppercase"
   const td = "border-b border-line/70 px-4 py-2.5 align-middle"
   const sites = siteItems(summaries)
-  const current = stripe.routes.map((route) => ({ product: route.product, site: route.site }))
-  // With several accounts, each product says which one sells it.
-  const showAccount = stripe.accounts.length > 1
-  const pickRoute = (product: string, value: string) =>
-    AllSitesMessage.PickedRoutes({
-      routes: current.map((route) => (route.product === product ? { product, site: value === auto ? null : value } : route)),
-      fallback: stripe.fallback
-    })
+  const count = (n: number) => `${formatCount(n)} ${n === 1 ? options.noun[0] : options.noun[1]}`
+  const current = options.rows.map((row) => ({ key: row.key, site: row.site }))
+  const pickRoute = (key: string, value: string) =>
+    options.pick(current.map((route) => (route.key === key ? { key, site: value === auto ? null : value } : route)), options.fallback)
   return h.div.class("overflow-x-auto").children(
     h.table.class("w-full min-w-[640px] border-separate border-spacing-0 text-[14px]").children(
       h.thead.children(
         h.tr.children(
-          h.th.class(th).children("Charges from"),
+          h.th.class(th).children(options.from),
           h.th.class(th, "w-[16rem]").children("Go to site"),
           h.th.class(th, "w-[10rem] text-right").children("Last 30 days")
         )
       ),
       h.tbody.children(
-        ...stripe.routes.map((route) =>
-          h.tr.key(route.product).children(
+        ...options.rows.map((row) =>
+          h.tr.key(row.key).children(
             h.td.class(td).children(
-              h.div.class("truncate font-medium").children(route.name),
-              h.div.class("truncate text-[12px] text-ink-3").children(
-                showAccount && route.account !== null && h.span.children(`${route.account} · `),
-                h.span.class("font-mono").children(route.product)
-              )
+              h.div.class("truncate font-medium").children(row.name),
+              h.div.class("truncate font-mono text-[12px] text-ink-3").children(row.detail)
             ),
             h.td.class(td).children(
               Dropdown(h, {
-                key: `route:${route.product}`,
+                key: `${options.id}:route:${row.key}`,
                 props: {
-                  label: `Site for ${route.name}`,
-                  value: route.site ?? auto,
-                  items: [{ value: auto, label: "Auto: metadata or domain" }, ...sites],
+                  label: `Site for ${row.name}`,
+                  value: row.site ?? auto,
+                  items: [{ value: auto, label: options.autoLabel }, ...sites],
                   variant: "field"
                 },
-                onEmit: { Picked: ({ value }) => pickRoute(route.product, value) }
+                onEmit: { Picked: ({ value }) => pickRoute(row.key, value) }
               })
             ),
             h.td.class(td, "text-right tabular-nums").children(
-              h.div.class("font-medium").children(formatRevenue(route.revenue)),
-              h.div.class("text-[12.5px] text-ink-3").children(`${formatCount(route.payments)} ${route.payments === 1 ? "charge" : "charges"}`)
+              h.div.class("font-medium").children(formatRevenue(row.revenue)),
+              h.div.class("text-[12.5px] text-ink-3").children(count(row.payments))
             )
           )
         ),
-        h.tr.key(":rest").class(stripe.unrouted.payments > 0 ? "bg-bad-soft/40" : "").children(
+        h.tr.key(":rest").class(options.unrouted.payments > 0 ? "bg-bad-soft/40" : "").children(
           h.td.class(td, "border-b-0").children(
             h.div.class("font-medium").children("Everything else"),
-            h.div.class("text-[12.5px]", stripe.unrouted.payments > 0 ? "text-bad" : "text-ink-3").children(
-              stripe.unrouted.payments > 0
-                ? `${formatCount(stripe.unrouted.payments)} ${stripe.unrouted.payments === 1 ? "charge" : "charges"} not on any site yet`
-                : "Charges nothing above sends anywhere"
+            h.div.class("text-[12.5px]", options.unrouted.payments > 0 ? "text-bad" : "text-ink-3").children(
+              options.unrouted.payments > 0
+                ? `${count(options.unrouted.payments)} not on any site yet`
+                : `${capitalize(options.noun[1])} nothing above sends anywhere`
             )
           ),
           h.td.class(td, "border-b-0").children(
             Dropdown(h, {
-              key: "route:fallback",
+              key: `${options.id}:route:fallback`,
               props: {
                 label: "Site for everything else",
-                value: stripe.fallback ?? unrouted,
+                value: options.fallback ?? unrouted,
                 items: [{ value: unrouted, label: "Keep unrouted" }, ...sites],
                 variant: "field"
               },
-              onEmit: { Picked: ({ value }) => AllSitesMessage.PickedRoutes({ routes: current, fallback: value === unrouted ? null : value }) }
+              onEmit: { Picked: ({ value }) => options.pick(current, value === unrouted ? null : value) }
             })
           ),
-          h.td.class(td, "border-b-0 text-right font-medium tabular-nums").children(formatRevenue(stripe.unrouted.revenue))
+          h.td.class(td, "border-b-0 text-right font-medium tabular-nums").children(formatRevenue(options.unrouted.revenue))
         )
       )
     )
   )
+}
+
+const stripeRoutes = (stripe: StripeStatus): RoutesOptions => {
+  // With several accounts, each product says which one sells it.
+  const showAccount = stripe.accounts.length > 1
+  return {
+    id: "stripe",
+    from: "Charges from",
+    noun: ["charge", "charges"],
+    autoLabel: "Auto: metadata or domain",
+    rows: stripe.routes.map((route) => ({
+      key: route.product,
+      detail: showAccount && route.account !== null ? `${route.account} · ${route.product}` : route.product,
+      ...route
+    })),
+    fallback: stripe.fallback,
+    unrouted: stripe.unrouted,
+    pick: (routes, fallback) => AllSitesMessage.PickedRoutes({ routes: routes.map(({ key, site }) => ({ product: key, site })), fallback })
+  }
 }
 
 const accountName = (account: StripeAccount) => account.name ?? account.id
@@ -531,13 +644,129 @@ const Connected = (h: H, model: Model, stripe: StripeStatus, summaries: Readonly
             "Charges go to the site named by their site metadata, or the site whose domain the checkout ran on. Products show here to route by hand."
           )
         )
-        : RoutesTable(h, stripe, summaries)
+        : RoutesTable(h, stripeRoutes(stripe), summaries)
     )
   )
 }
 
+// RevenueCat
+
+const RevenueCatMark = (h: H, size = "size-5 text-[9px]") =>
+  h.span.class("grid flex-none place-items-center rounded-[5px] bg-[#f2545b] font-bold text-white", size).attr("aria-hidden", "true").children("RC")
+
+const storeNames = new Map([
+  ["APP_STORE", "App Store"],
+  ["MAC_APP_STORE", "Mac App Store"],
+  ["PLAY_STORE", "Google Play"],
+  ["AMAZON", "Amazon Appstore"],
+  ["STRIPE", "Stripe"],
+  ["RC_BILLING", "Web Billing"],
+  ["PADDLE", "Paddle"],
+  ["ROKU", "Roku"],
+  ["PROMOTIONAL", "Promotional"],
+  ["TEST_STORE", "Test Store"]
+])
+const storeName = (store: string | null) =>
+  store === null ? "App" : storeNames.get(store) ?? capitalize(store.toLowerCase().replaceAll("_", " "))
+
+const revenueCatRoutes = (revenueCat: RevenueCatStatus): RoutesOptions => ({
+  id: "revenuecat",
+  from: "Purchases from",
+  noun: ["purchase", "purchases"],
+  autoLabel: "Auto: smolstat_site attribute",
+  rows: revenueCat.routes.map((route) => ({ key: route.app, name: storeName(route.store), detail: route.app, ...route })),
+  fallback: revenueCat.fallback,
+  unrouted: revenueCat.unrouted,
+  pick: (routes, fallback) => AllSitesMessage.PickedRevenueCatRoutes({ routes: routes.map(({ key, site }) => ({ app: key, site })), fallback })
+})
+
+// A value to paste elsewhere, with a copy button.
+const CopyField = (h: H, model: Model, id: string, label: string, text: string) => {
+  const copied = model.copied === id
+  return h.div.key(id).class("grid min-w-0 gap-1").children(
+    h.span.class("text-[12.5px] text-ink-3").children(label),
+    h.div.class("flex min-w-0 items-center gap-2").children(
+      h.code.class("min-w-0 flex-1 truncate rounded-[10px] border border-line bg-frame px-3 py-2 font-mono text-[13px]").attr("title", text).children(text),
+      h.button
+        .attr("type", "button")
+        .attr("aria-label", copied ? `${label} copied` : `Copy ${label}`)
+        .class(cls.button, "h-9 flex-none text-[13.5px]", copied ? "text-mark" : "text-ink-2")
+        .on("click", AllSitesMessage.ClickedCopy({ id, text }))
+        .children(Icon(h, copied ? "check" : "copy", "size-3.5"), copied ? "Copied" : "Copy")
+    )
+  )
+}
+
+const RevenueCatConnected = (h: H, model: Model, revenueCat: RevenueCatStatus, summaries: ReadonlyArray<SiteSummary>) => {
+  const last = revenueCat.lastEvent
+  return h.section.class("grid min-w-0 grid-rows-[auto_1fr] rounded-2xl border border-line bg-frame px-[5px] pb-[5px]").children(
+    h.header.class("flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-ink-3").children(
+      RevenueCatMark(h),
+      h.h2.class("text-[15px] font-normal text-ink-2").children("RevenueCat"),
+      last === null
+        ? h.span.class("inline-flex items-center gap-1.5 text-[13px] font-medium text-ink-2").children(
+          h.span.class("size-2 rounded-full bg-ink-3"),
+          "Waiting for the first event"
+        )
+        : h.span.class("inline-flex items-center gap-1.5 text-[13px] font-medium text-good").children(h.span.class("size-2 rounded-full bg-good"), "Connected"),
+      last !== null &&
+        h.span.class("min-w-0 truncate text-[13px]").attr("title", fullTime(last.at)).children(`${last.type} ${timeAgo(last.at)} · ${last.outcome}`),
+      h.div.class("ml-auto flex items-center gap-2").children(
+        h.button
+          .attr("type", "button")
+          .class(model.confirmDisconnectRevenueCat ? cls.danger : cls.button, "h-8 text-[13.5px]")
+          .on("click", AllSitesMessage.ClickedDisconnectRevenueCat())
+          .children(model.confirmDisconnectRevenueCat ? "Click again to disconnect" : "Disconnect")
+      )
+    ),
+    h.div.class("grid min-w-0 rounded-xl border border-line bg-surface shadow-card").children(
+      h.div.class("grid gap-3 border-b border-line px-4 py-3.5").children(
+        h.p.class("text-[14px] text-ink-2").children(
+          "In each RevenueCat project, open Integrations → Webhooks, add a configuration with these two values, and send a test event. Purchases count in USD, before the store's cut."
+        ),
+        h.div.class("grid gap-3 sm:grid-cols-2").children(
+          CopyField(h, model, "revenuecat:url", "Webhook URL", revenueCat.url),
+          CopyField(h, model, "revenuecat:authorization", "Authorization header", revenueCat.authorization ?? "")
+        )
+      ),
+      revenueCat.routes.length === 0 && revenueCat.unrouted.payments === 0
+        ? h.div.class("grid gap-1 px-4 py-6 text-center").children(
+          h.p.class("font-medium").children("No purchases yet"),
+          h.p.class("text-[14px] text-ink-2").children(
+            "Each app shows here with its first event, to send to a site. Or set the subscriber attribute smolstat_site to the site's id in the app."
+          )
+        )
+        : RoutesTable(h, revenueCatRoutes(revenueCat), summaries)
+    )
+  )
+}
+
+// The revenue connections: a panel to connect what isn't, then each one that is.
+const providers = (
+  h: H,
+  model: Model,
+  summaries: ReadonlyArray<SiteSummary>,
+  stripe: StripeStatus | undefined,
+  revenueCat: RevenueCatStatus | undefined,
+  busy: { readonly connecting: boolean; readonly syncing: boolean; readonly connectingRevenueCat: boolean }
+) => {
+  const show = { stripe: stripe?.connected === false, revenueCat: revenueCat?.connected === false }
+  return [
+    (show.stripe || show.revenueCat) && NotConnected(h, model, show, busy),
+    stripe?.connected === true && Connected(h, model, stripe, summaries, busy),
+    revenueCat?.connected === true && RevenueCatConnected(h, model, revenueCat, summaries)
+  ]
+}
+
 export const AllSitesNoDeps = AllSitesDef.make({
-  init: () => ({ connectOpen: false, key: "", connectError: null, confirmDisconnect: null }),
+  init: () => ({
+    connectOpen: false,
+    key: "",
+    connectError: null,
+    confirmDisconnect: null,
+    confirmDisconnectRevenueCat: false,
+    copied: null
+  }),
   update: ($, message) =>
     Match.valueTags(message, {
       ClickedSite: ({ id }) => $.emit(AllSitesEvents.RequestedSite({ id })),
@@ -556,10 +785,23 @@ export const AllSitesNoDeps = AllSitesDef.make({
         $.model.confirmDisconnect === account
           ? $.evolve({ confirmDisconnect: null }).run(DisconnectStripe.make({ account }))
           : $.evolve({ confirmDisconnect: account }),
+      ClickedConnectRevenueCat: () => $.run(ConnectRevenueCat.make({})),
+      PickedRevenueCatRoutes: ({ routes, fallback }) => $.run(SaveRevenueCatRoutes.make({ routes, fallback })),
+      ClickedDisconnectRevenueCat: () =>
+        $.model.confirmDisconnectRevenueCat
+          ? $.evolve({ confirmDisconnectRevenueCat: false }).run(DisconnectRevenueCat.make({}))
+          : $.evolve({ confirmDisconnectRevenueCat: true }),
+      ClickedCopy: ({ id, text }) => $.run(CopyText.make({ id, text })),
+      Copied: ({ id }) => $.evolve({ copied: id }).run(ForgetCopied.make({ id })),
+      ForgotCopied: ({ id }) => ($.model.copied === id ? $.evolve({ copied: null }) : $.evolve({})),
       Finished: () => $.evolve({})
     }),
   view: (h, model) => {
-    const busy = { connecting: h.isRunning(ConnectStripe), syncing: h.isRunning(SyncStripe) }
+    const busy = {
+      connecting: h.isRunning(ConnectStripe),
+      syncing: h.isRunning(SyncStripe),
+      connectingRevenueCat: h.isRunning(ConnectRevenueCat)
+    }
     return AsyncResult.match(h.queries.summary, {
       onInitial: () => h.p.class("text-ink-2").children("Loading sites…"),
       onFailure: () => h.p.class("text-bad").children("Couldn't load the sites."),
@@ -570,12 +812,14 @@ export const AllSitesNoDeps = AllSitesDef.make({
           sorted.length === 0
             ? EmptyNote(h, "No sites yet")
             : h.div.class("grid gap-4 sm:grid-cols-2 lg:grid-cols-3").children(...sorted.map((summary) => SiteCard(h, summary))),
-          AsyncResult.match(h.queries.stripe, {
-            onInitial: () => null,
-            onFailure: () => null,
-            onSuccess: ({ value: stripe }) =>
-              stripe.connected ? Connected(h, model, stripe, sorted, busy) : NotConnected(h, model, busy.connecting)
-          })
+          ...providers(
+            h,
+            model,
+            sorted,
+            Option.getOrUndefined(AsyncResult.value(h.queries.stripe)),
+            Option.getOrUndefined(AsyncResult.value(h.queries.revenueCat)),
+            busy
+          )
         )
       }
     })
@@ -584,6 +828,17 @@ export const AllSitesNoDeps = AllSitesDef.make({
 
 export const AllSites = AllSitesNoDeps.pipe(
   Component.provide(
-    Layer.mergeAll(GetSummary.layer, GetStripe.layer, ConnectStripe.layer, SaveStripeRoutes.layer, SyncStripe.layer, DisconnectStripe.layer)
+    Layer.mergeAll(
+      GetSummary.layer,
+      GetStripe.layer,
+      GetRevenueCat.layer,
+      ConnectStripe.layer,
+      SaveStripeRoutes.layer,
+      SyncStripe.layer,
+      DisconnectStripe.layer,
+      ConnectRevenueCat.layer,
+      SaveRevenueCatRoutes.layer,
+      DisconnectRevenueCat.layer
+    )
   )
 )

@@ -83,7 +83,7 @@ On first start the log prints a setup token. Open the dashboard, enter it and pi
 3. `bun test`
 4. build the binary
 5. generated files are committed: assets, migrations, the globe data, and no schema change without its migration
-6. smoke test: starts `dist/smolstat` on a fresh database and goes through setup, ingest, the live stream, stats, events, people, payments, the all-sites summary, Stripe and MCP
+6. smoke test: starts `dist/smolstat` on a fresh database and goes through setup, ingest, the live stream, stats, events, people, payments, the all-sites summary, Stripe, RevenueCat and MCP
 
 `bun run ci --skip smoke,test` leaves steps out.
 
@@ -131,6 +131,34 @@ smolstat.identify(user.id, { email: user.email })
 
 With React Navigation, call `smolstat.screen(navigationRef.getCurrentRoute().name)` in the container's `onReady` and `onStateChange`. Pass `device: "Tablet"` on tablets.
 
+With Expo Router, a hook in the root `_layout.tsx` reports every screen, tabs and modals included, and the current one again when the app comes back to the foreground, so a return visit counts:
+
+```ts
+import { usePathname } from "expo-router"
+import { useEffect, useRef } from "react"
+import { AppState } from "react-native"
+
+export function useScreenTracking() {
+  const pathname = usePathname()
+  const current = useRef(pathname)
+  useEffect(() => {
+    current.current = pathname
+    if (pathname !== "/") void smolstat.screen(pathname) // "/" is only the route before startup redirects
+  }, [pathname])
+  useEffect(() => {
+    let away = false // in the background, not just behind Control Center
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "background") away = true
+      if (state === "active" && away && current.current !== "/") void smolstat.screen(current.current)
+      if (state === "active") away = false
+    })
+    return () => subscription.remove()
+  }, [])
+}
+```
+
+An app without accounts can `identify()` with the id it gives RevenueCat as its app user id, so purchases land on the same person.
+
 **Swift** (iOS, iPadOS, macOS, visionOS, tvOS, watchOS): add the package, `.package(url: "https://github.com/atresnjo/smolstat", from: "0.5.0")`, product `Smolstat`.
 
 ```swift
@@ -164,7 +192,7 @@ It reads the OS and whether it is a phone, tablet or Mac by itself, and keeps it
 
 ## Revenue
 
-The All sites view shows each site's visitors, trend, revenue and live visitors, and the Stripe connection.
+The All sites view shows each site's visitors, trend, revenue and live visitors, and the Stripe and RevenueCat connections.
 
 **Stripe.** Click Connect Stripe and paste a restricted key with Charges, Invoices, Checkout Sessions and Products set to Read, and Webhook Endpoints to Write. smolstat imports the last 90 days of charges, adds a webhook when Stripe can reach it over https, and checks for new charges every 15 minutes either way. Each account's charges feed every site.
 
@@ -177,7 +205,15 @@ Several Stripe accounts, such as an organization's, each need their own key, sin
 
 A payment belongs to a person by `userId` metadata or the checkout's `client_reference_id`, else by email: the person whose `email` trait matches, also when they are identified later. Refunds are subtracted.
 
-**Anything else** (App Store, Paddle, invoices) goes through the API with the API token:
+**RevenueCat** (App Store, Google Play and the other stores it covers). Click Connect RevenueCat, then in each RevenueCat project open Integrations → Webhooks, add a configuration with the URL and Authorization header shown (its environment can stay on both: smolstat skips sandbox), and send a test event. RevenueCat has no API to list past purchases, so revenue counts from then on. Purchases, renewals and one-time purchases are recorded in USD, RevenueCat's `price`: what the customer paid, before the store's commission and taxes. Free trials and sandbox purchases are left out, and a refund is subtracted. RevenueCat reports a refund only for a subscription's latest period, so refunds of earlier periods stay counted. While a Stripe account is connected too, purchases RevenueCat bills through Stripe are left to the Stripe connection, so they don't count twice. Each purchase goes to:
+
+1. the site named by the subscriber attribute `smolstat_site` (`Purchases.shared.attribution.setAttributes(["smolstat_site": "acme"])`),
+2. else the site its app is routed to (the table under All sites),
+3. else the fallback site, or nowhere until a route takes it.
+
+A purchase belongs to the person whose user id is the app user id, so log users in to RevenueCat with the id you pass to `identify()`. Anonymous RevenueCat ids are skipped for an alias, else the `$email` attribute links it by email.
+
+**Anything else** (Paddle, invoices) goes through the API with the API token:
 
 ```ts
 const smolstat = createSmolstat({ host: "https://stats.example.com", site: "acme", token: process.env.SMOLSTAT_TOKEN })

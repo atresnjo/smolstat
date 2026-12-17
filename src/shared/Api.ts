@@ -153,7 +153,7 @@ export const PeoplePage = Schema.Struct({
 })
 export interface PeoplePage extends Schema.Schema.Type<typeof PeoplePage> {}
 
-export const PaymentSource = Schema.Literals(["api", "stripe"])
+export const PaymentSource = Schema.Literals(["api", "stripe", "revenuecat"])
 export type PaymentSource = typeof PaymentSource.Type
 
 export const Payment = Schema.Struct({
@@ -289,6 +289,47 @@ export const StripeStatus = Schema.Struct({
   unrouted: Schema.Struct({ payments: Schema.Number, revenue: Schema.Array(Money) })
 })
 export interface StripeStatus extends Schema.Schema.Type<typeof StripeStatus> {}
+
+// A RevenueCat app (iOS, Android, web...) and the site its purchases go to.
+export const RevenueCatRoute = Schema.Struct({
+  // RevenueCat's app id, such as app1a2b3c4d
+  app: Schema.String,
+  // APP_STORE, PLAY_STORE, STRIPE...: the store of its latest event
+  store: Schema.NullOr(Schema.String),
+  // null: the purchase's `smolstat_site` attribute decides
+  site: Schema.NullOr(Schema.String),
+  // its purchases in the last 30 days
+  payments: Schema.Number,
+  revenue: Schema.Array(Money)
+})
+export interface RevenueCatRoute extends Schema.Schema.Type<typeof RevenueCatRoute> {}
+
+export const RevenueCatEvent = Schema.Struct({
+  type: Schema.String,
+  at: Schema.Number,
+  app: Schema.NullOr(Schema.String),
+  environment: Schema.NullOr(Schema.String),
+  // what smolstat did with it, such as "Recorded $9.99" or "Skipped: sandbox"
+  outcome: Schema.String
+})
+export interface RevenueCatEvent extends Schema.Schema.Type<typeof RevenueCatEvent> {}
+
+// The server's RevenueCat webhook. Every RevenueCat project posts to the same
+// URL with the same Authorization header. Each purchase goes to the site its
+// `smolstat_site` subscriber attribute names, else the site its app is routed
+// to, else the fallback site. With no fallback it waits, unrouted, for a route.
+export const RevenueCatStatus = Schema.Struct({
+  connected: Schema.Boolean,
+  // where RevenueCat should post, and the Authorization header to send
+  url: Schema.String,
+  authorization: Schema.NullOr(Schema.String),
+  lastEvent: Schema.NullOr(RevenueCatEvent),
+  routes: Schema.Array(RevenueCatRoute),
+  fallback: Schema.NullOr(Schema.String),
+  // last 30 days of purchases that no route sends anywhere
+  unrouted: Schema.Struct({ payments: Schema.Number, revenue: Schema.Array(Money) })
+})
+export interface RevenueCatStatus extends Schema.Schema.Type<typeof RevenueCatStatus> {}
 
 export class StripeConnectFailed extends Schema.TaggedError<StripeConnectFailed>()(
   "StripeConnectFailed",
@@ -528,7 +569,25 @@ export class StripeGroup extends HttpApiGroup.make("stripe")
   .prefix("/api")
 {}
 
-export class Api extends HttpApi.make("smolstat").add(AuthGroup).add(SitesGroup).add(StatsGroup).add(ExploreGroup).add(RevenueGroup).add(StripeGroup) {}
+export class RevenueCatGroup extends HttpApiGroup.make("revenuecat")
+  .add(
+    HttpApiEndpoint.get("status", "/revenuecat", { success: RevenueCatStatus }),
+    // Makes a new Authorization value, which replaces the old one.
+    HttpApiEndpoint.post("connect", "/revenuecat/connect", { success: RevenueCatStatus }),
+    // Forgets the Authorization value, so the webhook refuses calls. Recorded payments stay.
+    HttpApiEndpoint.post("disconnect", "/revenuecat/disconnect", { success: RevenueCatStatus }),
+    HttpApiEndpoint.put("routes", "/revenuecat/routes", {
+      payload: Schema.Struct({
+        routes: Schema.Array(Schema.Struct({ app: Schema.String, site: Schema.NullOr(Schema.String) })),
+        fallback: Schema.NullOr(Schema.String)
+      }),
+      success: RevenueCatStatus
+    })
+  )
+  .prefix("/api")
+{}
+
+export class Api extends HttpApi.make("smolstat").add(AuthGroup).add(SitesGroup).add(StatsGroup).add(ExploreGroup).add(RevenueGroup).add(StripeGroup).add(RevenueCatGroup) {}
 
 // What the SDK posts to /api/event. Short keys keep the beacon small.
 export const IncomingEvent = Schema.Struct({

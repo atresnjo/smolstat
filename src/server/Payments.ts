@@ -20,8 +20,9 @@ import { Db } from "./db/Db.ts"
 import { payments, profiles } from "./db/schema.ts"
 import { Sites } from "./Sites.ts"
 
-// A charge as the Stripe sync stores it, amounts in minor units.
-export interface StripePayment {
+// A payment a provider sent, as Stripe's sync or RevenueCat's webhook stores
+// it, amounts in minor units.
+export interface ImportedPayment {
   readonly siteId: string
   readonly id: string
   readonly ts: number
@@ -31,10 +32,13 @@ export interface StripePayment {
   readonly userId: string | null
   readonly email: string | null
   readonly description: string | null
+  // what routes it to a site: Stripe's product or RevenueCat's app
   readonly product: string | null
   readonly domain: string | null
   readonly siteHint: string | null
 }
+
+export type ImportedSource = Exclude<PaymentSource, "api">
 
 export interface PaymentQuery {
   readonly range: Range
@@ -52,8 +56,8 @@ export class Payments extends Context.Service<Payments, {
   readonly between: (siteId: string, from: number, to: number) => Effect.Effect<ReadonlyArray<Money>>
   // All-time net revenue of each of these people, per currency.
   readonly forPeople: (siteId: string, userIds: ReadonlyArray<string>) => Effect.Effect<ReadonlyMap<string, ReadonlyArray<Money>>>
-  // Stores a Stripe charge, replacing an earlier copy wherever it was routed.
-  readonly saveStripe: (payment: StripePayment) => Effect.Effect<void>
+  // Stores a provider's payment, replacing an earlier copy wherever it was routed.
+  readonly saveImported: (source: ImportedSource, payment: ImportedPayment) => Effect.Effect<void>
   // Gives payments that only have an email the user id of the person with
   // that email, now that they may have been identified.
   readonly linkEmails: Effect.Effect<void>
@@ -218,13 +222,13 @@ export class Payments extends Context.Service<Payments, {
               Effect.orDie
             )
 
-      const saveStripe = (payment: StripePayment) =>
+      const saveImported = (source: ImportedSource, payment: ImportedPayment) =>
         Effect.gen(function* () {
           const userId = payment.userId ?? (payment.email === null || payment.siteId === "" ? null : yield* userByEmail(payment.siteId, payment.email))
           yield* db.transaction((tx) =>
             Effect.gen(function* () {
-              yield* tx.delete(payments).where(and(eq(payments.source, "stripe"), eq(payments.id, payment.id)))
-              yield* tx.insert(payments).values({ ...payment, userId, source: "stripe" })
+              yield* tx.delete(payments).where(and(eq(payments.source, source), eq(payments.id, payment.id)))
+              yield* tx.insert(payments).values({ ...payment, userId, source })
             })
           ).pipe(Effect.orDie)
         })
@@ -236,7 +240,7 @@ export class Payments extends Context.Service<Payments, {
           order by p.last_seen desc limit 1)
         where user_id is null and email is not null and site_id != ''`).pipe(Effect.asVoid, Effect.orDie)
 
-      return Payments.of({ record, list, revenue, between, forPeople, saveStripe, linkEmails })
+      return Payments.of({ record, list, revenue, between, forPeople, saveImported, linkEmails })
     })
   )
 }
@@ -251,7 +255,7 @@ const toPayment = (row: typeof payments.$inferSelect): Payment => ({
   userId: row.userId,
   email: row.email,
   description: row.description,
-  source: row.source === "stripe" ? "stripe" : "api"
+  source: row.source === "stripe" || row.source === "revenuecat" ? row.source : "api"
 })
 
 // Amounts in different currencies don't compare, so the currency paid in
