@@ -82,6 +82,8 @@ export const EventRow = Schema.Struct({
   visitor: Schema.String,
   sessionId: Schema.String,
   userId: Schema.NullOr(Schema.String),
+  // the person's `email` trait, when they have one
+  email: Schema.NullOr(Schema.String),
   country: Schema.NullOr(Schema.String),
   browser: Schema.NullOr(Schema.String),
   os: Schema.NullOr(Schema.String),
@@ -245,6 +247,8 @@ export interface SiteSummary extends Schema.Schema.Type<typeof SiteSummary> {}
 export const StripeRoute = Schema.Struct({
   product: Schema.String,
   name: Schema.String,
+  // the connected account that sells it, when its product list says so
+  account: Schema.NullOr(Schema.String),
   // null: the checkout's domain or the charge's `site` metadata decides
   site: Schema.NullOr(Schema.String),
   // its charges in the last 30 days
@@ -253,13 +257,11 @@ export const StripeRoute = Schema.Struct({
 })
 export interface StripeRoute extends Schema.Schema.Type<typeof StripeRoute> {}
 
-// The server's Stripe connection. One Stripe account feeds every site: each
-// charge goes to the site its `site` metadata names, else the site its
-// product is routed to, else the site whose domain the checkout ran on, else
-// the fallback site. With no fallback it waits, unrouted, for a route.
-export const StripeStatus = Schema.Struct({
-  connected: Schema.Boolean,
-  account: Schema.NullOr(Schema.String),
+// One connected Stripe account and how its charges arrive.
+export const StripeAccount = Schema.Struct({
+  // Stripe's account id (acct_…), or key_… when the key can't read its account
+  id: Schema.String,
+  name: Schema.NullOr(Schema.String),
   livemode: Schema.Boolean,
   // Whether Stripe pushes new charges to /api/stripe/webhook. Without it a
   // sync every 15 minutes picks them up.
@@ -269,7 +271,18 @@ export const StripeStatus = Schema.Struct({
   // charges seen by the sync that runs or ran last
   synced: Schema.Number,
   lastSync: Schema.NullOr(Schema.Number),
-  error: Schema.NullOr(Schema.String),
+  error: Schema.NullOr(Schema.String)
+})
+export interface StripeAccount extends Schema.Schema.Type<typeof StripeAccount> {}
+
+// The server's Stripe connection: one restricted key per Stripe account (an
+// organization's accounts each need their own), all feeding every site. Each
+// charge goes to the site its `site` metadata names, else the site its
+// product is routed to, else the site whose domain the checkout ran on, else
+// the fallback site. With no fallback it waits, unrouted, for a route.
+export const StripeStatus = Schema.Struct({
+  connected: Schema.Boolean,
+  accounts: Schema.Array(StripeAccount),
   routes: Schema.Array(StripeRoute),
   fallback: Schema.NullOr(Schema.String),
   // last 30 days of charges that no route sends anywhere
@@ -490,14 +503,18 @@ export class StripeGroup extends HttpApiGroup.make("stripe")
   .add(
     HttpApiEndpoint.get("status", "/stripe", { success: StripeStatus }),
     // Checks a restricted key, adds the webhook when Stripe can reach this
-    // server, and imports the last 90 days of charges in the background.
+    // server, and imports the last 90 days of charges in the background. A
+    // key for an account already connected replaces that account's key.
     HttpApiEndpoint.post("connect", "/stripe/connect", {
       payload: Schema.Struct({ key: Schema.String.check(Schema.isMinLength(20), Schema.isMaxLength(300)) }),
       success: StripeStatus,
       error: StripeConnectFailed
     }),
-    // Removes the webhook and forgets the key. Imported payments stay.
-    HttpApiEndpoint.post("disconnect", "/stripe/disconnect", { success: StripeStatus }),
+    // Removes one account's webhook and forgets its key. Imported payments stay.
+    HttpApiEndpoint.post("disconnect", "/stripe/disconnect", {
+      payload: Schema.Struct({ account: Schema.String }),
+      success: StripeStatus
+    }),
     HttpApiEndpoint.put("routes", "/stripe/routes", {
       payload: Schema.Struct({
         routes: Schema.Array(Schema.Struct({ product: Schema.String, site: Schema.NullOr(Schema.String) })),
@@ -505,6 +522,7 @@ export class StripeGroup extends HttpApiGroup.make("stripe")
       }),
       success: StripeStatus
     }),
+    // Syncs every account.
     HttpApiEndpoint.post("sync", "/stripe/sync", { success: StripeStatus })
   )
   .prefix("/api")
@@ -518,7 +536,8 @@ export const IncomingEvent = Schema.Struct({
   s: SiteId,
   // event name: "pageview", "$identify", or your own
   n: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64)),
-  // page URL; its host must belong to the site's domain
+  // page URL, whose host must belong to the site's domain, or a path such as
+  // "/settings" (an app's screen), read as a page on the site's domain
   u: Schema.String.check(Schema.isMaxLength(2048)),
   // referrer URL
   r: Schema.optional(Schema.String.check(Schema.isMaxLength(2048))),
@@ -527,6 +546,13 @@ export const IncomingEvent = Schema.Struct({
   // your own user id
   i: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
   // browser language, such as "en-US"
-  l: Schema.optional(Schema.String.check(Schema.isMaxLength(35)))
+  l: Schema.optional(Schema.String.check(Schema.isMaxLength(35))),
+  // Apps only. A random id the app keeps per install. It marks the event as
+  // coming from an app: the visitor is a daily hash of it instead of IP and
+  // user agent, which many phones share behind a carrier's NAT.
+  v: Schema.optional(Schema.String.check(Schema.isMinLength(8), Schema.isMaxLength(64))),
+  // Apps only: the OS, such as "iOS" or "Android", and the kind of device
+  o: Schema.optional(Schema.String.check(Schema.isMaxLength(32))),
+  d: Schema.optional(Schema.Literals(["Mobile", "Tablet", "Desktop"]))
 })
 export interface IncomingEvent extends Schema.Schema.Type<typeof IncomingEvent> {}

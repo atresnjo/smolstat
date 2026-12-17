@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto"
 import { describe, expect, test } from "bun:test"
-import { routeCharge, verifyStripeSignature } from "./Stripe.ts"
+import { routeCharge, signedBy, verifyStripeSignature } from "./Stripe.ts"
 
 const sign = (secret: string, body: string, t: number) => `t=${t},v1=${createHmac("sha256", secret).update(`${t}.${body}`).digest("hex")}`
 
@@ -45,5 +45,28 @@ describe("routeCharge", () => {
   test("the fallback takes the rest, else it stays unrouted", () => {
     expect(routeCharge({ ...facts, domain: "elsewhere.io" }, routing, sites)).toBe("")
     expect(routeCharge({ ...facts, domain: "elsewhere.io" }, { ...routing, fallback: "shop" }, sites)).toBe("shop")
+  })
+})
+
+describe("signedBy", () => {
+  const now = 1_800_000_000_000
+  const body = JSON.stringify({ type: "charge.succeeded" })
+  const asked = { id: "acct_asked", webhookSecret: "whsec_asked" }
+  const pilot = { id: "acct_pilot", webhookSecret: "whsec_pilot" }
+  const polled = { id: "acct_polled", webhookSecret: null }
+
+  test("picks the account whose secret signed the call", () => {
+    expect(signedBy([asked, pilot, polled], body, sign("whsec_pilot", body, now / 1000), now)).toBe(pilot)
+    expect(signedBy([asked, pilot, polled], body, sign("whsec_asked", body, now / 1000), now)).toBe(asked)
+  })
+
+  test("refuses a call no account signed", () => {
+    expect(signedBy([asked, pilot], body, sign("whsec_other", body, now / 1000), now)).toBe("badSignature")
+    expect(signedBy([asked, pilot], body, undefined, now)).toBe("badSignature")
+  })
+
+  test("with no webhook on any account, Stripe isn't connected", () => {
+    expect(signedBy([], body, sign("whsec_asked", body, now / 1000), now)).toBe("notConnected")
+    expect(signedBy([polled], body, sign("whsec_asked", body, now / 1000), now)).toBe("notConnected")
   })
 })

@@ -273,11 +273,17 @@ export class Analytics extends Context.Service<Analytics, {
         const where = eventWhere(siteId, filters)
         const limit = Math.min(Math.max(filters.limit ?? 50, 1), 500)
         const [found, count] = yield* Effect.all([
-          db.select().from(events).where(where).orderBy(desc(events.ts), desc(events.id)).limit(limit),
+          db
+            .select({ event: events, email: sql<string | null>`nullif(${profiles.traits}->>'email', '')` })
+            .from(events)
+            .leftJoin(profiles, and(eq(profiles.siteId, events.siteId), eq(profiles.userId, events.userId)))
+            .where(where)
+            .orderBy(desc(events.ts), desc(events.id))
+            .limit(limit),
           db.select({ n: sql<number>`count(*)` }).from(events).where(where)
         ]).pipe(Effect.orDie)
         return {
-          rows: found.map(toEventRow),
+          rows: found.map(({ event, email }) => toEventRow(event, email)),
           total: count[0]?.n ?? 0
         } satisfies EventPage
       })
@@ -438,7 +444,7 @@ const decodeProps = Schema.decodeUnknownOption(Schema.fromJsonString(Props))
 const parseProps = (input: string | null): Props | null =>
   input === null ? null : Option.getOrNull(decodeProps(input))
 
-const toEventRow = (row: typeof events.$inferSelect): EventRow => ({
+const toEventRow = (row: typeof events.$inferSelect, email: string | null): EventRow => ({
   id: row.id,
   ts: row.ts,
   name: row.name,
@@ -446,6 +452,7 @@ const toEventRow = (row: typeof events.$inferSelect): EventRow => ({
   visitor: row.visitor,
   sessionId: row.sessionId,
   userId: row.userId,
+  email: email === null ? null : String(email),
   country: row.country,
   browser: row.browser,
   os: row.os,

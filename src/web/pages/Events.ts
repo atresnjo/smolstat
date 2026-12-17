@@ -210,10 +210,10 @@ const PersonCell = (h: H, row: EventRow) =>
     )
     : h.button
       .attr("type", "button")
-      .attr("title", `Only ${row.userId}`)
+      .attr("title", row.email === null ? `Only ${row.userId}` : `Only ${row.email} (${row.userId})`)
       .class("flex max-w-full cursor-pointer items-center gap-2 rounded-md text-left hover:text-mark")
       .on("click", EventsMessage.ClickedPersonLink({ userId: row.userId }))
-      .children(Avatar(h, row.userId), h.span.class("truncate").children(row.userId))
+      .children(Avatar(h, row.userId, row.email ?? row.userId), h.span.class("truncate").children(row.email ?? row.userId))
 
 const CountryCell = (h: H, code: string | null) =>
   code === null
@@ -262,6 +262,7 @@ const Detail = (h: H, row: EventRow) => {
         Field("Path", row.path),
         Field("Session", row.sessionId),
         Field("Visitor", row.visitor),
+        row.userId !== null && Field("User id", row.userId),
         ...props.map(([key, value]) => Field(key, String(value)))
       )
     )

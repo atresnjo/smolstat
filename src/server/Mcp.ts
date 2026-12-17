@@ -67,7 +67,7 @@ const ListPayments = Tool.make("list_payments", {
 
 const GetStripeStatus = Tool.make("get_stripe_status", {
   description:
-    "Whether Stripe is connected, whether its webhook works, the last sync, and how charges are routed to sites: each product's site and last-30-day revenue, the fallback site, and what nothing routes yet.",
+    "The connected Stripe accounts (each with whether its webhook works and its last sync), and how charges are routed to sites: each product's site and last-30-day revenue, the fallback site, and what nothing routes yet.",
   success: StripeStatus
 }).annotate(Tool.Readonly, true)
 
