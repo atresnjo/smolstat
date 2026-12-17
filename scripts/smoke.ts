@@ -20,6 +20,35 @@ const port = 3900 + Math.floor(Math.random() * 90)
 const base = urlFlag === -1 ? `http://127.0.0.1:${port}` : args[urlFlag + 1]!
 
 let server: ReturnType<typeof Bun.spawn> | undefined
+
+// A stand-in for RevenueCat's API v2, for the binary's API-key reads: one
+// project for the key "sk_smoke_good", 401 for any other.
+const revenueCatApi = Bun.serve({
+  port: 0,
+  hostname: "127.0.0.1",
+  fetch: (request) => {
+    if (request.headers.get("authorization") !== "Bearer sk_smoke_good") {
+      return Response.json({ type: "authentication_error", message: "Invalid API key" }, { status: 401 })
+    }
+    const path = new URL(request.url).pathname
+    if (path === "/projects") return Response.json({ object: "list", items: [{ object: "project", id: "proj_smoke", name: "Smoke app" }] })
+    if (path === "/projects/proj_smoke/metrics/overview") {
+      const metric = (id: string, name: string, period: string, value: number) =>
+        ({ object: "overview_metric", id, name, description: name, unit: "$", period, value, last_updated_at: Date.now() - 60_000 })
+      return Response.json({
+        object: "overview_metrics",
+        currency: "USD",
+        metrics: [
+          metric("mrr", "MRR", "P28D", 1234.5),
+          metric("revenue", "Revenue", "P28D", 4321),
+          metric("active_subscriptions", "Active Subscriptions", "P0D", 42),
+          metric("active_trials", "Active Trials", "P0D", 7)
+        ]
+      })
+    }
+    return Response.json({ type: "resource_missing", message: "Not found" }, { status: 404 })
+  }
+})
 let dir: string | undefined
 let failed = false
 
@@ -70,7 +99,8 @@ try {
   if (binary !== undefined) {
     dir = await mkdtemp(join(tmpdir(), "smolstat-smoke-"))
     server = Bun.spawn([binary], {
-      env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATABASE_PATH: join(dir, "smoke.db"), SETUP_TOKEN: setupToken },
+      env: { ...process.env, PORT: String(port), HOST: "127.0.0.1", DATABASE_PATH: join(dir, "smoke.db"), SETUP_TOKEN: setupToken,
+        REVENUECAT_API_URL: `http://127.0.0.1:${revenueCatApi.port}` },
       stdout: "inherit",
       stderr: "inherit"
     })
@@ -259,6 +289,27 @@ try {
     if (after.routes[0]?.app !== "app1" || after.lastEvent?.type !== "CANCELLATION") throw new Error(`unexpected status ${JSON.stringify(after)}`)
   })
 
+  // Only against the binary: it reads the stand-in API above.
+  if (binary !== undefined) {
+    await step("a RevenueCat API key shows its project's current totals", async () => {
+      const bad = await api("/api/revenuecat/keys", { method: "POST", body: JSON.stringify({ key: "sk_smoke_wrong" }) })
+      expectStatus(bad, 400, "a key RevenueCat refuses")
+      if (!(await bad.text()).includes("didn't accept the key")) throw new Error("the refusal doesn't say why")
+      const added = await api("/api/revenuecat/keys", { method: "POST", body: JSON.stringify({ key: "sk_smoke_good" }) })
+      expectStatus(added, 200, "a good key")
+      const project = (await added.json()).projects[0]
+      const mrr = project?.metrics.find((metric: { id: string }) => metric.id === "mrr")
+      const trials = project?.metrics.find((metric: { id: string }) => metric.id === "active_trials")
+      if (project?.name !== "Smoke app" || mrr?.value !== 1234.5 || mrr?.money !== true || trials?.money !== false) {
+        throw new Error(`unexpected project ${JSON.stringify(project)}`)
+      }
+      const status = await (await api("/api/revenuecat")).json()
+      if (JSON.stringify(status).includes("sk_smoke_good")) throw new Error("the status shows the key")
+      const removed = await api("/api/revenuecat/projects/remove", { method: "POST", body: JSON.stringify({ project: "proj_smoke" }) })
+      if ((await removed.json()).projects.length !== 0) throw new Error("the project is still there")
+    })
+  }
+
   await step("MCP answers with the API token", async () => {
     const { token } = await (await api("/api/auth/token")).json()
     const response = await fetch(`${base}/mcp`, {
@@ -288,6 +339,7 @@ try {
   failed = true
 } finally {
   server?.kill("SIGKILL")
+  await revenueCatApi.stop(true)
   if (dir !== undefined) await rm(dir, { recursive: true, force: true })
 }
 

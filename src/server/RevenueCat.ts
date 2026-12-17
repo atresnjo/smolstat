@@ -22,12 +22,13 @@
 // route takes it.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import { and, eq, inArray, like, sql } from "drizzle-orm"
-import { Config, Context, Effect, Layer, Option, Schema, Semaphore } from "effect"
-import { RevenueCatEvent, type RevenueCatRoute, type RevenueCatStatus } from "../shared/Api.ts"
+import { Config, Context, Effect, Layer, Option, Ref, Schema, Semaphore } from "effect"
+import { RevenueCatEvent, RevenueCatKeyFailed, type RevenueCatProject, type RevenueCatRoute, type RevenueCatStatus } from "../shared/Api.ts"
 import { formatMoney, toMajor, toMinor } from "../shared/money.ts"
 import { Db } from "./db/Db.ts"
 import { payments, settings } from "./db/schema.ts"
 import { type ImportedPayment, Payments, toMoney } from "./Payments.ts"
+import { listProjects, overview, type OverviewResult, revenueCatApiUrl } from "./RevenueCatApi.ts"
 import { Sites } from "./Sites.ts"
 import { routeCharge, stripeAccountPrefix } from "./Stripe.ts"
 
@@ -40,8 +41,15 @@ const keys = {
   routes: "revenuecat_routes",
   // apps seen, with their store
   apps: "revenuecat_apps",
-  lastEvent: "revenuecat_last_event"
+  lastEvent: "revenuecat_last_event",
+  // projects with a v2 API key, for their current totals
+  projects: "revenuecat_projects"
 } as const
+
+// How long a project's overview is shown before it is read again. RevenueCat
+// allows 25 metrics calls a minute per project and computes them slowly anyway.
+const overviewFresh = 10 * 60_000
+const overviewRetry = 2 * 60_000
 
 // What RevenueCat posts: `{ api_version, event }`. Only the fields read below.
 const Attributes = Schema.Record(Schema.String, Schema.Struct({ value: Schema.optional(Schema.NullOr(Schema.String)) }))
@@ -156,6 +164,19 @@ const decodeApps = Schema.decodeUnknownOption(AppsJson)
 const encodeApps = Schema.encodeSync(AppsJson)
 const LastEventJson = Schema.fromJsonString(RevenueCatEvent)
 const decodeLastEvent = Schema.decodeUnknownOption(LastEventJson)
+
+const StoredProject = Schema.Struct({ id: Schema.String, name: Schema.String, key: Schema.String })
+type StoredProject = typeof StoredProject.Type
+const ProjectsJson = Schema.fromJsonString(Schema.Array(StoredProject))
+const decodeProjects = Schema.decodeUnknownOption(ProjectsJson)
+const encodeProjects = Schema.encodeSync(ProjectsJson)
+
+// The last read of a project's overview.
+interface Cached {
+  readonly at: number
+  readonly result: OverviewResult | null
+  readonly error: string | null
+}
 const encodeLastEvent = Schema.encodeSync(LastEventJson)
 
 export type RevenueCatRejection = "notConnected" | "unauthorized" | "badBody"
@@ -170,6 +191,9 @@ export class RevenueCat extends Context.Service<RevenueCat, {
     fallback: string | null,
     origin: string
   ) => Effect.Effect<RevenueCatStatus>
+  // Keeps a v2 secret key to show its project's current totals.
+  readonly addKey: (key: string, origin: string) => Effect.Effect<RevenueCatStatus, RevenueCatKeyFailed>
+  readonly removeProject: (project: string, origin: string) => Effect.Effect<RevenueCatStatus>
   // Takes a webhook call: the raw body and its Authorization header.
   readonly webhook: (body: string, authorization: string | undefined) => Effect.Effect<void, RevenueCatRejection>
 }>()("smolstat/RevenueCat") {
@@ -180,8 +204,12 @@ export class RevenueCat extends Context.Service<RevenueCat, {
       const sites = yield* Sites
       const payments_ = yield* Payments
       const publicUrl = yield* Config.option(Config.String("PUBLIC_URL"))
+      const apiUrl = yield* Config.String("REVENUECAT_API_URL").pipe(Config.withDefault(revenueCatApiUrl))
       // One event at a time, so the apps list isn't written over by another.
       const lock = yield* Semaphore.make(1)
+      const scope = yield* Effect.scope
+      const overviews = yield* Ref.make<ReadonlyMap<string, Cached>>(new Map())
+      const reading = new Set<string>()
 
       const read = Effect.fnUntraced(function* () {
         const rows = yield* db.select().from(settings).where(inArray(settings.key, Object.values(keys))).pipe(Effect.orDie)
@@ -202,6 +230,53 @@ export class RevenueCat extends Context.Service<RevenueCat, {
         })
       const appsOf = (stored: ReadonlyMap<string, string>) =>
         new Map(Option.getOrElse(decodeApps(stored.get(keys.apps) ?? ""), (): ReadonlyArray<readonly [string, string | null]> => []))
+
+      const projectsOf = (stored: ReadonlyMap<string, string>) =>
+        Option.getOrElse(decodeProjects(stored.get(keys.projects) ?? ""), (): ReadonlyArray<StoredProject> => [])
+
+      const remember = (id: string, cached: Cached) => Ref.update(overviews, (all) => new Map(all).set(id, cached))
+
+      // Reads a project's overview again, keeping the last good numbers on a failure.
+      const refresh = (project: StoredProject) =>
+        overview(apiUrl, project.key, project.id).pipe(
+          Effect.matchEffect({
+            onSuccess: (result) => remember(project.id, { at: Date.now(), result, error: null }),
+            onFailure: (error) =>
+              Ref.get(overviews).pipe(
+                Effect.flatMap((all) => remember(project.id, { at: Date.now(), result: all.get(project.id)?.result ?? null, error: error.message }))
+              )
+          }),
+          Effect.ensuring(Effect.sync(() => reading.delete(project.id)))
+        )
+
+      // The status is polled every few seconds. A project never read (after a
+      // restart) is read now; a stale one in the background, for a later poll.
+      const projectsStatus = Effect.fnUntraced(function* (projects: ReadonlyArray<StoredProject>) {
+        const before = yield* Ref.get(overviews)
+        const now = Date.now()
+        const first: Array<StoredProject> = []
+        for (const project of projects) {
+          const last = before.get(project.id)
+          const stale = last === undefined || now - last.at > (last.error === null ? overviewFresh : overviewRetry)
+          if (!stale || reading.has(project.id)) continue
+          reading.add(project.id)
+          if (last === undefined) first.push(project)
+          else yield* refresh(project).pipe(Effect.forkIn(scope))
+        }
+        yield* Effect.forEach(first, refresh, { concurrency: "unbounded", discard: true })
+        const cached = yield* Ref.get(overviews)
+        return projects.map((project): RevenueCatProject => {
+          const last = cached.get(project.id)
+          return {
+            id: project.id,
+            name: project.name,
+            metrics: last?.result?.metrics ?? [],
+            currency: last?.result?.currency ?? "USD",
+            updatedAt: last?.result?.updatedAt ?? null,
+            error: last?.error ?? null
+          }
+        })
+      })
 
       const status = Effect.fnUntraced(function* (origin: string) {
         const stored = yield* read()
@@ -236,7 +311,8 @@ export class RevenueCat extends Context.Service<RevenueCat, {
           lastEvent: Option.getOrNull(decodeLastEvent(stored.get(keys.lastEvent) ?? "")),
           routes,
           fallback: routing.fallback,
-          unrouted: { payments: unrouted.reduce((n, row) => n + row.n, 0), revenue: toMoney(unrouted) }
+          unrouted: { payments: unrouted.reduce((n, row) => n + row.n, 0), revenue: toMoney(unrouted) },
+          projects: yield* projectsStatus(projectsOf(stored))
         } satisfies RevenueCatStatus
       })
 
@@ -247,7 +323,39 @@ export class RevenueCat extends Context.Service<RevenueCat, {
       })
 
       const disconnect = Effect.fn("RevenueCat.disconnect")(function* (origin: string) {
-        yield* forget([keys.secret, keys.lastEvent])
+        yield* forget([keys.secret, keys.lastEvent, keys.projects])
+        yield* Ref.set(overviews, new Map())
+        return yield* status(origin)
+      })
+
+      const addKey = Effect.fn("RevenueCat.addKey")(function* (key: string, origin: string) {
+        const trimmed = key.trim()
+        const fail = (message: string) => Effect.fail(new RevenueCatKeyFailed({ message }))
+        if (/^(appl|goog|amzn|strp|rcb|test)_/.test(trimmed)) {
+          return yield* fail("That's a public SDK key. Create a v2 secret key under Project settings → API keys.")
+        }
+        const found = yield* listProjects(apiUrl, trimmed).pipe(Effect.catch((error) => fail(error.message)))
+        if (found.length === 0) return yield* fail("The key can't see any project")
+        // A key belongs to one project; read it now so a missing permission shows here.
+        const results = yield* Effect.forEach(found, (project) =>
+          overview(apiUrl, trimmed, project.id).pipe(
+            Effect.map((result) => ({ project, result })),
+            Effect.catch((error) => fail(error.message))
+          ))
+        const kept = projectsOf(yield* read()).filter((project) => !found.some((f) => f.id === project.id))
+        yield* write([[keys.projects, encodeProjects([...kept, ...found.map((project) => ({ id: project.id, name: project.name, key: trimmed }))])]])
+        for (const { project, result } of results) yield* remember(project.id, { at: Date.now(), result, error: null })
+        return yield* status(origin)
+      })
+
+      const removeProject = Effect.fn("RevenueCat.removeProject")(function* (project: string, origin: string) {
+        const kept = projectsOf(yield* read()).filter((p) => p.id !== project)
+        yield* (kept.length === 0 ? forget([keys.projects]) : write([[keys.projects, encodeProjects(kept)]]))
+        yield* Ref.update(overviews, (all) => {
+          const next = new Map(all)
+          next.delete(project)
+          return next
+        })
         return yield* status(origin)
       })
 
@@ -373,7 +481,7 @@ export class RevenueCat extends Context.Service<RevenueCat, {
         }))
       })
 
-      return RevenueCat.of({ status, connect, disconnect, setRoutes, webhook })
+      return RevenueCat.of({ status, connect, disconnect, setRoutes, addKey, removeProject, webhook })
     })
   )
 }

@@ -314,6 +314,34 @@ export const RevenueCatEvent = Schema.Struct({
 })
 export interface RevenueCatEvent extends Schema.Schema.Type<typeof RevenueCatEvent> {}
 
+// One of RevenueCat's overview numbers, such as MRR or active trials.
+export const RevenueCatMetric = Schema.Struct({
+  // RevenueCat's id, such as mrr, revenue, active_subscriptions, active_trials
+  id: Schema.String,
+  name: Schema.String,
+  description: Schema.NullOr(Schema.String),
+  // ISO 8601: P0D for right now, P28D for the last 28 days
+  period: Schema.NullOr(Schema.String),
+  // an amount in the project's currency in major units when `money`, else a count
+  value: Schema.Number,
+  money: Schema.Boolean
+})
+export interface RevenueCatMetric extends Schema.Schema.Type<typeof RevenueCatMetric> {}
+
+// A RevenueCat project read through its API key: its current totals across
+// all its apps, whatever the webhook has seen.
+export const RevenueCatProject = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  metrics: Schema.Array(RevenueCatMetric),
+  currency: Schema.String,
+  // when RevenueCat last computed the metrics
+  updatedAt: Schema.NullOr(Schema.Number),
+  // why the last read failed; the metrics are the last good ones
+  error: Schema.NullOr(Schema.String)
+})
+export interface RevenueCatProject extends Schema.Schema.Type<typeof RevenueCatProject> {}
+
 // The server's RevenueCat webhook. Every RevenueCat project posts to the same
 // URL with the same Authorization header. Each purchase goes to the site its
 // `smolstat_site` subscriber attribute names, else the site its app is routed
@@ -327,9 +355,17 @@ export const RevenueCatStatus = Schema.Struct({
   routes: Schema.Array(RevenueCatRoute),
   fallback: Schema.NullOr(Schema.String),
   // last 30 days of purchases that no route sends anywhere
-  unrouted: Schema.Struct({ payments: Schema.Number, revenue: Schema.Array(Money) })
+  unrouted: Schema.Struct({ payments: Schema.Number, revenue: Schema.Array(Money) }),
+  // projects with an API key, for their current totals
+  projects: Schema.Array(RevenueCatProject)
 })
 export interface RevenueCatStatus extends Schema.Schema.Type<typeof RevenueCatStatus> {}
+
+export class RevenueCatKeyFailed extends Schema.TaggedError<RevenueCatKeyFailed>()(
+  "RevenueCatKeyFailed",
+  { message: Schema.String },
+  { httpApiStatus: 400 }
+) {}
 
 export class StripeConnectFailed extends Schema.TaggedError<StripeConnectFailed>()(
   "StripeConnectFailed",
@@ -581,6 +617,18 @@ export class RevenueCatGroup extends HttpApiGroup.make("revenuecat")
         routes: Schema.Array(Schema.Struct({ app: Schema.String, site: Schema.NullOr(Schema.String) })),
         fallback: Schema.NullOr(Schema.String)
       }),
+      success: RevenueCatStatus
+    }),
+    // Reads a v2 secret key's project and its overview, then keeps the key to
+    // show the project's current totals. A key for a project already added replaces it.
+    HttpApiEndpoint.post("addKey", "/revenuecat/keys", {
+      payload: Schema.Struct({ key: Schema.String.check(Schema.isMinLength(10), Schema.isMaxLength(300)) }),
+      success: RevenueCatStatus,
+      error: RevenueCatKeyFailed
+    }),
+    // Forgets a project's key.
+    HttpApiEndpoint.post("removeProject", "/revenuecat/projects/remove", {
+      payload: Schema.Struct({ project: Schema.String }),
       success: RevenueCatStatus
     })
   )

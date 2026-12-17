@@ -6,7 +6,7 @@ import { Html } from "@effect/ui/html"
 import { Dialog, Input } from "@effect/ui-kit"
 import { Effect, Layer, Match, Option, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import type { Money, Range, RevenueCatStatus, SiteSummary, StripeAccount, StripeStatus } from "../../shared/Api.ts"
+import type { Money, Range, RevenueCatMetric, RevenueCatProject, RevenueCatStatus, SiteSummary, StripeAccount, StripeStatus } from "../../shared/Api.ts"
 import { formatMoney } from "../../shared/money.ts"
 import { Dropdown } from "../Dropdown.ts"
 import { ApiClient, GetRevenueCat, GetStripe, GetSummary, RevenueCatTag, RevenueTag, StripeTag } from "../queries.ts"
@@ -48,6 +48,12 @@ export const AllSitesMessage = UiSchema.TaggedEnum({
     fallback: Schema.NullOr(Schema.String)
   },
   ClickedDisconnectRevenueCat: {},
+  ToggledRevenueCatKey: {},
+  UpdatedRevenueCatKey: { value: Schema.String },
+  SubmittedRevenueCatKey: {},
+  SucceededRevenueCatKey: {},
+  FailedRevenueCatKey: { reason: Schema.String },
+  ClickedRemoveProject: { project: Schema.String },
   ClickedCopy: { id: Schema.String, text: Schema.String },
   Copied: { id: Schema.String },
   ForgotCopied: { id: Schema.String },
@@ -168,6 +174,42 @@ export class DisconnectRevenueCat extends Command.Service<DisconnectRevenueCat>(
   ).pipe(Layer.provide(ApiClient.layer))
 }
 
+export class AddRevenueCatKey extends Command.Service<AddRevenueCatKey>()("smolstat/AddRevenueCatKey", {
+  args: { key: Schema.String },
+  success: AllSitesMessage,
+  invalidates: () => [RevenueCatTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return ({ key }) =>
+        client.revenuecat.addKey({ payload: { key } }).pipe(
+          Effect.match({
+            onSuccess: () => AllSitesMessage.SucceededRevenueCatKey(),
+            onFailure: (error) =>
+              AllSitesMessage.FailedRevenueCatKey({
+                reason: error._tag === "RevenueCatKeyFailed" ? error.message : "The key couldn't be checked. Try again."
+              })
+          })
+        )
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
+export class RemoveRevenueCatProject extends Command.Service<RemoveRevenueCatProject>()("smolstat/RemoveRevenueCatProject", {
+  args: { project: Schema.String },
+  success: AllSitesMessage,
+  invalidates: () => [RevenueCatTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return ({ project }) =>
+        client.revenuecat.removeProject({ payload: { project } }).pipe(Effect.ignore, Effect.as(AllSitesMessage.Finished()))
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
 // Copies a setup value. A browser that refuses leaves the button as it was.
 const CopyText = Command.make("CopyText", { args: { id: Schema.String, text: Schema.String } }, ({ id, text }) =>
   Effect.tryPromise(() => navigator.clipboard.writeText(text)).pipe(
@@ -189,6 +231,12 @@ const AllSitesDef = Html.component({
     // The account whose Disconnect was clicked once: it takes a second click.
     confirmDisconnect: Schema.NullOr(Schema.String),
     confirmDisconnectRevenueCat: Schema.Boolean,
+    // The RevenueCat API key form, for a project's current totals.
+    revenueCatKeyOpen: Schema.Boolean,
+    revenueCatKey: Schema.String,
+    revenueCatKeyError: Schema.NullOr(Schema.String),
+    // The project whose Remove was clicked once: it takes a second click.
+    confirmRemoveProject: Schema.NullOr(Schema.String),
     // The value just copied, for its button's "Copied".
     copied: Schema.NullOr(Schema.String)
   }),
@@ -697,7 +745,88 @@ const CopyField = (h: H, model: Model, id: string, label: string, text: string) 
   )
 }
 
-const RevenueCatConnected = (h: H, model: Model, revenueCat: RevenueCatStatus, summaries: ReadonlyArray<SiteSummary>) => {
+const periodNames = new Map([["P0D", "now"], ["P28D", "last 28 days"]])
+
+const MetricTile = (h: H, metric: RevenueCatMetric, currency: string) =>
+  h.div.key(metric.id).class("grid min-w-0 gap-0.5 rounded-xl border border-line bg-frame px-3 py-2.5").attr("title", metric.description ?? metric.name).children(
+    h.span.class("truncate text-[12.5px] text-ink-3").children(
+      metric.name,
+      metric.period !== null && periodNames.has(metric.period) && h.span.class("text-ink-3/80").children(` · ${periodNames.get(metric.period)}`)
+    ),
+    h.span.class("truncate text-[20px] font-semibold tabular-nums").children(
+      metric.money ? formatMoney(metric.value, currency) : formatCount(metric.value)
+    )
+  )
+
+const ProjectTotals = (h: H, model: Model, project: RevenueCatProject) => {
+  const confirming = model.confirmRemoveProject === project.id
+  return h.div.key(project.id).class("grid gap-2.5 border-b border-line px-4 py-3.5").children(
+    h.div.class("flex flex-wrap items-center gap-x-3 gap-y-1").children(
+      h.span.class("truncate font-medium").children(project.name),
+      h.span.class("text-[13px] text-ink-3").children(
+        project.updatedAt !== null
+          ? h.span.attr("title", fullTime(project.updatedAt)).children(`Updated ${timeAgo(project.updatedAt)}`)
+          : project.error === null
+          ? "Reading…"
+          : null
+      ),
+      h.button
+        .attr("type", "button")
+        .attr("aria-label", confirming ? `Click again to remove ${project.name}'s key` : `Remove ${project.name}'s key`)
+        .class(confirming ? cls.danger : cls.button, "ml-auto h-8 text-[13.5px]")
+        .on("click", AllSitesMessage.ClickedRemoveProject({ project: project.id }))
+        .children(confirming ? "Click again to remove" : "Remove key")
+    ),
+    project.metrics.length > 0 &&
+      h.div.class("grid grid-cols-2 gap-2 sm:grid-cols-4").children(
+        // MRR and revenue first, the counts after, each in RevenueCat's order
+        ...[...project.metrics].sort((a, b) => Number(b.money) - Number(a.money)).map((metric) => MetricTile(h, metric, project.currency))
+      ),
+    project.error !== null &&
+      h.p.class("flex items-start gap-2 text-[13px] text-bad").children(h.span.class("flex pt-0.5").children(Icon(h, "info", "size-3.5")), project.error)
+  )
+}
+
+const RevenueCatKeyForm = (h: H, model: Model, adding: boolean) =>
+  h.form
+    .class("grid gap-2.5 border-b border-line px-4 py-3.5")
+    .attr("aria-label", "Add a RevenueCat API key")
+    .on("submit", AllSitesMessage.SubmittedRevenueCatKey())
+    .children(
+      h.p.class("text-[14px] text-ink-2").children(
+        "In RevenueCat, open Project settings → API keys and create a V2 secret key with Project configuration: Projects Read and Charts & metrics: Overview Read, the rest No access. One key per project."
+      ),
+      h.div.class("flex flex-wrap items-center gap-2").children(
+        Input(h, { props: { value: model.revenueCatKey }, onUpdate: ({ value }) => AllSitesMessage.UpdatedRevenueCatKey({ value }) })
+          .class(cls.input, "min-w-0 flex-1 font-mono text-[13.5px]")
+          .attrs({ name: "revenuecat-key", autocomplete: "off", spellcheck: "false", placeholder: "sk_…", "aria-label": "RevenueCat secret key" }),
+        h.button
+          .attr("type", "submit")
+          .class(cls.primary)
+          .disabled(adding || model.revenueCatKey.trim() === "")
+          .children(adding ? "Checking…" : "Add key"),
+        h.button.attr("type", "button").class(cls.button).on("click", AllSitesMessage.ToggledRevenueCatKey()).children("Cancel")
+      ),
+      model.revenueCatKeyError !== null && h.p.class("text-sm text-bad").attr("role", "alert").children(model.revenueCatKeyError),
+      h.p.class("text-[12.5px] text-ink-3").children("The key stays on this server and can only read.")
+    )
+
+// A project's current MRR, revenue and subscribers, from RevenueCat's API:
+// totals across its apps, including what came before the webhook.
+const RevenueCatTotals = (h: H, model: Model, revenueCat: RevenueCatStatus, adding: boolean) =>
+  revenueCat.projects.length === 0 && !model.revenueCatKeyOpen
+    ? h.div.class("flex flex-wrap items-center gap-3 border-b border-line px-4 py-3.5").children(
+      h.p.class("min-w-0 flex-1 text-[14px] text-ink-2").children(
+        "The webhook counts purchases from now on. Add an API key to see each project's current MRR, revenue and subscribers too."
+      ),
+      h.button.attr("type", "button").class(cls.button, "h-9 text-[14px]").on("click", AllSitesMessage.ToggledRevenueCatKey()).children("Add API key")
+    )
+    : h.div.class("contents").children(
+      ...revenueCat.projects.map((project) => ProjectTotals(h, model, project)),
+      model.revenueCatKeyOpen && RevenueCatKeyForm(h, model, adding)
+    )
+
+const RevenueCatConnected = (h: H, model: Model, revenueCat: RevenueCatStatus, summaries: ReadonlyArray<SiteSummary>, adding: boolean) => {
   const last = revenueCat.lastEvent
   return h.section.class("grid min-w-0 grid-rows-[auto_1fr] rounded-2xl border border-line bg-frame px-[5px] pb-[5px]").children(
     h.header.class("flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-ink-3").children(
@@ -712,6 +841,13 @@ const RevenueCatConnected = (h: H, model: Model, revenueCat: RevenueCatStatus, s
       last !== null &&
         h.span.class("min-w-0 truncate text-[13px]").attr("title", fullTime(last.at)).children(`${last.type} ${timeAgo(last.at)} · ${last.outcome}`),
       h.div.class("ml-auto flex items-center gap-2").children(
+        revenueCat.projects.length > 0 &&
+          !model.revenueCatKeyOpen &&
+          h.button
+            .attr("type", "button")
+            .class(cls.button, "h-8 text-[13.5px]")
+            .on("click", AllSitesMessage.ToggledRevenueCatKey())
+            .children("Add API key"),
         h.button
           .attr("type", "button")
           .class(model.confirmDisconnectRevenueCat ? cls.danger : cls.button, "h-8 text-[13.5px]")
@@ -720,6 +856,7 @@ const RevenueCatConnected = (h: H, model: Model, revenueCat: RevenueCatStatus, s
       )
     ),
     h.div.class("grid min-w-0 rounded-xl border border-line bg-surface shadow-card").children(
+      RevenueCatTotals(h, model, revenueCat, adding),
       h.div.class("grid gap-3 border-b border-line px-4 py-3.5").children(
         h.p.class("text-[14px] text-ink-2").children(
           "In each RevenueCat project, open Integrations → Webhooks, add a configuration with these two values, and send a test event. Purchases count in USD, before the store's cut."
@@ -748,13 +885,13 @@ const providers = (
   summaries: ReadonlyArray<SiteSummary>,
   stripe: StripeStatus | undefined,
   revenueCat: RevenueCatStatus | undefined,
-  busy: { readonly connecting: boolean; readonly syncing: boolean; readonly connectingRevenueCat: boolean }
+  busy: { readonly connecting: boolean; readonly syncing: boolean; readonly connectingRevenueCat: boolean; readonly addingRevenueCatKey: boolean }
 ) => {
   const show = { stripe: stripe?.connected === false, revenueCat: revenueCat?.connected === false }
   return [
     (show.stripe || show.revenueCat) && NotConnected(h, model, show, busy),
     stripe?.connected === true && Connected(h, model, stripe, summaries, busy),
-    revenueCat?.connected === true && RevenueCatConnected(h, model, revenueCat, summaries)
+    revenueCat?.connected === true && RevenueCatConnected(h, model, revenueCat, summaries, busy.addingRevenueCatKey)
   ]
 }
 
@@ -765,6 +902,10 @@ export const AllSitesNoDeps = AllSitesDef.make({
     connectError: null,
     confirmDisconnect: null,
     confirmDisconnectRevenueCat: false,
+    revenueCatKeyOpen: false,
+    revenueCatKey: "",
+    revenueCatKeyError: null,
+    confirmRemoveProject: null,
     copied: null
   }),
   update: ($, message) =>
@@ -791,6 +932,19 @@ export const AllSitesNoDeps = AllSitesDef.make({
         $.model.confirmDisconnectRevenueCat
           ? $.evolve({ confirmDisconnectRevenueCat: false }).run(DisconnectRevenueCat.make({}))
           : $.evolve({ confirmDisconnectRevenueCat: true }),
+      ToggledRevenueCatKey: () =>
+        $.evolve({ revenueCatKeyOpen: !$.model.revenueCatKeyOpen, revenueCatKey: "", revenueCatKeyError: null }),
+      UpdatedRevenueCatKey: ({ value }) => $.evolve({ revenueCatKey: value, revenueCatKeyError: null }),
+      SubmittedRevenueCatKey: () =>
+        $.model.revenueCatKey.trim() === ""
+          ? $.evolve({ revenueCatKeyError: "Paste the key first" })
+          : $.evolve({ revenueCatKeyError: null }).run(AddRevenueCatKey.make({ key: $.model.revenueCatKey.trim() })),
+      SucceededRevenueCatKey: () => $.evolve({ revenueCatKeyOpen: false, revenueCatKey: "", revenueCatKeyError: null }),
+      FailedRevenueCatKey: ({ reason }) => $.evolve({ revenueCatKeyError: reason }),
+      ClickedRemoveProject: ({ project }) =>
+        $.model.confirmRemoveProject === project
+          ? $.evolve({ confirmRemoveProject: null }).run(RemoveRevenueCatProject.make({ project }))
+          : $.evolve({ confirmRemoveProject: project }),
       ClickedCopy: ({ id, text }) => $.run(CopyText.make({ id, text })),
       Copied: ({ id }) => $.evolve({ copied: id }).run(ForgetCopied.make({ id })),
       ForgotCopied: ({ id }) => ($.model.copied === id ? $.evolve({ copied: null }) : $.evolve({})),
@@ -800,7 +954,8 @@ export const AllSitesNoDeps = AllSitesDef.make({
     const busy = {
       connecting: h.isRunning(ConnectStripe),
       syncing: h.isRunning(SyncStripe),
-      connectingRevenueCat: h.isRunning(ConnectRevenueCat)
+      connectingRevenueCat: h.isRunning(ConnectRevenueCat),
+      addingRevenueCatKey: h.isRunning(AddRevenueCatKey)
     }
     return AsyncResult.match(h.queries.summary, {
       onInitial: () => h.p.class("text-ink-2").children("Loading sites…"),
@@ -838,7 +993,9 @@ export const AllSites = AllSitesNoDeps.pipe(
       DisconnectStripe.layer,
       ConnectRevenueCat.layer,
       SaveRevenueCatRoutes.layer,
-      DisconnectRevenueCat.layer
+      DisconnectRevenueCat.layer,
+      AddRevenueCatKey.layer,
+      RemoveRevenueCatProject.layer
     )
   )
 )
