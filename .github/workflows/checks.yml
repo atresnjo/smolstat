@@ -87,3 +87,10 @@ jobs:
       - name: Container log
         if: always()
         run: docker logs smolstat || true
+
+  swift:
+    name: Swift SDK
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test

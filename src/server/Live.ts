@@ -2,7 +2,7 @@ import { Context, Effect, Layer, Schedule } from "effect"
 import type { LiveSnapshot, LiveVisitor } from "../shared/Api.ts"
 
 // Who is on each site right now, kept in memory for the live view. Ingest
-// records every browser event here; nothing is read from the database.
+// records every browser and app event here; nothing is read from the database.
 //
 // The hot path is one Map lookup and a few field writes per event. Snapshots
 // are built only for sites someone is watching, at most once a tick, and the

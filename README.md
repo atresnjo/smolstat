@@ -112,6 +112,56 @@ const smolstat = createSmolstat({ host: "https://stats.example.com", site: "acme
 smolstat.track("purchase", { amount: 49 }, { url: "https://acme.com/billing", userId: user.id })
 ```
 
+### Apps
+
+Apps report screens instead of pages. A screen counts as the page `/<name>` on the site's domain, so the same site can hold a website and its apps, and the browser breakdown shows them as `App`. Each install keeps a random id that tells devices apart; the server stores only a hash of it that changes every day, as with browsers, so no visit is tied to the next day's.
+
+**React Native.** `src/sdk/index.ts` is one file with no dependencies: copy it into the app. Pass a storage such as AsyncStorage so the install id and the identified user outlive a launch.
+
+```ts
+import { Platform } from "react-native"
+import AsyncStorage from "@react-native-async-storage/async-storage"
+import { createSmolstat } from "./smolstat"
+
+const smolstat = createSmolstat({ host: "https://stats.example.com", site: "acme", app: { os: Platform.OS, storage: AsyncStorage } })
+smolstat.screen("Settings")
+smolstat.track("signup", { plan: "pro" })
+smolstat.identify(user.id, { email: user.email })
+```
+
+With React Navigation, call `smolstat.screen(navigationRef.getCurrentRoute().name)` in the container's `onReady` and `onStateChange`. Pass `device: "Tablet"` on tablets.
+
+**Swift** (iOS, iPadOS, macOS, visionOS, tvOS, watchOS): add the package, `.package(url: "https://github.com/atresnjo/smolstat", from: "0.5.0")`, product `Smolstat`.
+
+```swift
+import Smolstat
+
+let smolstat = Smolstat(host: URL(string: "https://stats.example.com")!, site: "acme")
+smolstat.screen("Settings")
+smolstat.track("signup", ["plan": "pro", "seats": 3])
+smolstat.identify(user.id, traits: ["email": user.email])
+smolstat.reset()
+```
+
+It reads the OS and whether it is a phone, tablet or Mac by itself, and keeps its ids in `UserDefaults`.
+
+**Anything else** (Kotlin, Flutter, a game): `POST /api/event` with a JSON body. Send `content-type: text/plain` from a browser to skip the CORS preflight; it answers 202.
+
+| Key | |
+| --- | --- |
+| `s` | site id |
+| `n` | event name: `pageview`, `$identify`, or your own |
+| `u` | page URL on the site's domain, or a path such as `/settings` |
+| `p` | properties, or traits for `$identify`: strings, numbers, booleans |
+| `i` | your user id, for identified people |
+| `r`, `l` | referrer URL, language such as `en-US` |
+| `v` | apps: the install id, a random string of 8 to 64 characters you keep |
+| `o`, `d` | apps: the OS (`iOS`, `Android`, ...) and `Mobile`, `Tablet` or `Desktop` |
+
+```json
+{ "s": "acme", "n": "pageview", "u": "/settings", "v": "3f9c2a7e5b1d4c08a6e2f1b9d7c3e5a4", "o": "Android", "d": "Mobile" }
+```
+
 ## Revenue
 
 The All sites view shows each site's visitors, trend, revenue and live visitors, and the Stripe connection.

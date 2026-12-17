@@ -55,6 +55,9 @@ interface Beacon {
   readonly r?: string
   readonly i?: string
   readonly p?: Readonly<Record<string, string | number | boolean>>
+  readonly v?: string
+  readonly o?: string
+  readonly d?: string
 }
 
 const browser = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
@@ -141,15 +144,21 @@ try {
     expectStatus(await send({ s: "smoke", n: "signup", u: "https://smoke.test/pricing", p: { plan: "pro" } }), 202, "custom event")
     expectStatus(await send({ s: "smoke", n: "$identify", u: "https://smoke.test/", i: "user-1", p: { email: "a@b.c" } }), 202, "identify")
     expectStatus(await send({ s: "smoke", n: "pageview" }), 400, "malformed event")
+    // An app: a screen path, an install id, and the HTTP library's user agent.
+    const app = "Acme/1 CFNetwork/1568.100.1 Darwin/24.0.0"
+    expectStatus(await send({ s: "smoke", n: "pageview", u: "/Home", v: "install-0001", o: "ios", d: "Tablet" }, app), 202, "app screen")
+    expectStatus(await send({ s: "smoke", n: "pageview", u: "//evil.test/Home", v: "install-0001" }, app), 202, "app screen off the domain")
   })
 
   await step("live stream shows the visitor", async () => {
     const until = Date.now() + 5_000
     while (Date.now() < until) {
       const snapshot = await nextSnapshot()
-      if (snapshot.visitors === 1) {
-        const [person] = snapshot.people
-        if (person.country !== "BA" || person.path !== "/pricing") throw new Error(`unexpected visitor ${JSON.stringify(person)}`)
+      if (snapshot.visitors === 2) {
+        const person = snapshot.people.find((p: { path: string }) => p.path === "/pricing")
+        if (person?.country !== "BA") throw new Error(`unexpected visitor ${JSON.stringify(snapshot.people)}`)
+        const app = snapshot.people.find((p: { path: string }) => p.path === "/Home")
+        if (app?.browser !== "App" || app.os !== "iOS" || app.device !== "Tablet") throw new Error(`unexpected app visitor ${JSON.stringify(app)}`)
         if (!snapshot.pings.some(([, path]: [string, string]) => path === "/pricing")) throw new Error("no ping for the pageview")
         return
       }
@@ -163,9 +172,10 @@ try {
       const stats = await (await api("/api/stats/smoke?range=24h")).json()
       const events = await (await api("/api/events/smoke?range=24h")).json()
       const people = await (await api("/api/people/smoke")).json()
-      return stats.totals.pageviews === 1 && stats.totals.events === 1 &&
+      return stats.totals.pageviews === 2 && stats.totals.events === 1 && stats.totals.visitors === 2 &&
         stats.breakdowns.referrers.some((row: { name: string }) => row.name === "news.ycombinator.com") &&
-        events.total === 2 && people.total === 1
+        stats.breakdowns.os.some((row: { name: string }) => row.name === "iOS") &&
+        events.total === 3 && people.total === 1
     }, "the batch writer to flush"))
 
   await step("payments, revenue and the all-sites summary", async () => {
@@ -182,7 +192,7 @@ try {
     const person = await (await api("/api/people/smoke/user-1")).json()
     if (person.revenue[0]?.amount !== 49.5) throw new Error(`the payment isn't on the person: ${JSON.stringify(person)}`)
     const summary = await (await api("/api/summary?range=24h")).json()
-    if (summary[0]?.id !== "smoke" || summary[0]?.totals.pageviews !== 1 || summary[0]?.revenue[0]?.amount !== 49.5) {
+    if (summary[0]?.id !== "smoke" || summary[0]?.totals.pageviews !== 2 || summary[0]?.revenue[0]?.amount !== 49.5) {
       throw new Error(`unexpected summary ${JSON.stringify(summary)}`)
     }
   })

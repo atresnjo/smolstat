@@ -6,7 +6,7 @@ import { events, payments, profiles, sessions, settings } from "./db/schema.ts"
 import { GeoIp } from "./GeoIp.ts"
 import { Live } from "./Live.ts"
 import { Sites } from "./Sites.ts"
-import { isBot, parseUserAgent } from "./userAgent.ts"
+import { isBot, type ParsedAgent, parseUserAgent } from "./userAgent.ts"
 
 export interface RequestInfo {
   readonly ip: string
@@ -226,22 +226,25 @@ export class Ingest extends Context.Service<Ingest, {
             .pipe(Effect.map((rows) => rows[0]), Effect.orElseSucceed(() => undefined))
 
       const track = Effect.fn("Ingest.track")(function* (event: IncomingEvent, info: RequestInfo) {
-        const bot = isBot(info.userAgent)
+        // Apps send an install id. They aren't crawled, and their user agent
+        // is the HTTP library's, so it says nothing about bots or devices.
+        const app = event.v !== undefined
+        const bot = !app && isBot(info.userAgent)
         // A server-side send: no browser, but it names the user.
         const fromServer = bot && event.i !== undefined
         if (bot && !fromServer) return false
 
         const site = yield* sites.lookup(event.s)
         if (site === undefined) return false
-        const url = parseUrl(event.u)
+        const url = resolveUrl(event.u, site.domain)
         if (url === undefined || !hostMatches(url.hostname, site.domain)) return false
 
         const now = Date.now()
-        const agent = fromServer ? undefined : parseUserAgent(info.userAgent)
+        const agent = fromServer ? undefined : app ? appAgent(event) : parseUserAgent(info.userAgent)
         const country = (fromServer ? undefined : geo.country(info.ip)) ?? info.country ?? null
         const visitor = fromServer
           ? hash(`${secret}|${site.id}|user|${event.i}`)
-          : dailyVisitor(secret, site.id, info, now)
+          : dailyVisitor(secret, site.id, app ? `app|${event.v}` : `${info.ip}|${info.userAgent}`, now)
         const userId = event.i ?? null
 
         const profile: ProfileUpdate | undefined = userId === null ? undefined : {
@@ -376,14 +379,43 @@ const loadSecret = Effect.gen(function* () {
 
 // A browser visitor is a hash of the day, site, IP and user agent, so no
 // cookie is set and the same person counts as a new visitor the next day (UTC).
-const dailyVisitor = (secret: string, siteId: string, info: RequestInfo, now: number) => {
+// An app visitor is the same with its install id in place of IP and user agent:
+// the id never reaches the database, so visits can't be joined across days.
+const dailyVisitor = (secret: string, siteId: string, device: string, now: number) => {
   const day = new Date(now).toISOString().slice(0, 10)
-  return hash(`${secret}|${day}|${siteId}|${info.ip}|${info.userAgent}`)
+  return hash(`${secret}|${day}|${siteId}|${device}`)
 }
 
 const hash = (input: string) => new Bun.CryptoHasher("sha256").update(input).digest("hex").slice(0, 16)
 
 const parseUrl = (input: string) => URL.parse(input) ?? undefined
+
+// A bare path, such as an app's screen, is a page on the site's own domain.
+export const resolveUrl = (input: string, domain: string) =>
+  (input.startsWith("/") && !input.startsWith("//") ? URL.parse(input, `https://${domain}`) : URL.parse(input)) ?? undefined
+
+const osNames = new Map([
+  ["ios", "iOS"],
+  ["ipados", "iOS"],
+  ["android", "Android"],
+  ["macos", "macOS"],
+  ["windows", "Windows"],
+  ["linux", "Linux"],
+  ["visionos", "visionOS"],
+  ["tvos", "tvOS"],
+  ["watchos", "watchOS"]
+])
+
+// What an app says about itself, in the names the dashboard uses for browsers:
+// React Native's Platform.OS ("ios") reads the same as Swift's "iOS".
+export const appAgent = (event: IncomingEvent): ParsedAgent => {
+  const os = event.o === undefined || event.o === "" ? "Other" : osNames.get(event.o.toLowerCase()) ?? event.o
+  return {
+    browser: "App",
+    os,
+    device: event.d ?? (os === "macOS" || os === "Windows" || os === "Linux" ? "Desktop" : "Mobile")
+  }
+}
 
 export const hostMatches = (hostname: string, domain: string) => {
   const host = hostname.toLowerCase().replace(/^www\./, "")

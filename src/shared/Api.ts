@@ -518,7 +518,8 @@ export const IncomingEvent = Schema.Struct({
   s: SiteId,
   // event name: "pageview", "$identify", or your own
   n: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64)),
-  // page URL; its host must belong to the site's domain
+  // page URL, whose host must belong to the site's domain, or a path such as
+  // "/settings" (an app's screen), read as a page on the site's domain
   u: Schema.String.check(Schema.isMaxLength(2048)),
   // referrer URL
   r: Schema.optional(Schema.String.check(Schema.isMaxLength(2048))),
@@ -527,6 +528,13 @@ export const IncomingEvent = Schema.Struct({
   // your own user id
   i: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(256))),
   // browser language, such as "en-US"
-  l: Schema.optional(Schema.String.check(Schema.isMaxLength(35)))
+  l: Schema.optional(Schema.String.check(Schema.isMaxLength(35))),
+  // Apps only. A random id the app keeps per install. It marks the event as
+  // coming from an app: the visitor is a daily hash of it instead of IP and
+  // user agent, which many phones share behind a carrier's NAT.
+  v: Schema.optional(Schema.String.check(Schema.isMinLength(8), Schema.isMaxLength(64))),
+  // Apps only: the OS, such as "iOS" or "Android", and the kind of device
+  o: Schema.optional(Schema.String.check(Schema.isMaxLength(32))),
+  d: Schema.optional(Schema.Literals(["Mobile", "Tablet", "Desktop"]))
 })
 export interface IncomingEvent extends Schema.Schema.Type<typeof IncomingEvent> {}
