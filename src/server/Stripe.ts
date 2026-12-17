@@ -1,19 +1,20 @@
-// The server's Stripe connection: one restricted key, pasted in the
-// dashboard, feeds every site's revenue.
+// The server's Stripe connection: one restricted key per Stripe account,
+// pasted in the dashboard, feeds every site's revenue. A Stripe organization's
+// accounts each need their own key, since restricted keys belong to one account.
 //
-// Charges come in two ways. A webhook, which smolstat adds to the Stripe
-// account when Stripe can reach this server, pushes each one as it happens.
-// A sync every 15 minutes (and a 90-day import on connect) lists them, so a
-// server Stripe can't reach still gets them.
+// Charges come in two ways. A webhook, which smolstat adds to each account
+// when Stripe can reach this server, pushes each one as it happens. A sync
+// every 15 minutes (and a 90-day import on connect) lists them, so a server
+// Stripe can't reach still gets them.
 //
 // Each charge is routed to a site, in this order: a `site` in its metadata
 // (or its subscription's or checkout's), the site its product is routed to,
 // the site whose domain the checkout returned to, the fallback site. A charge
 // nothing routes is kept under no site until a route takes it.
-import { createHmac, timingSafeEqual } from "node:crypto"
-import { and, eq, inArray, sql } from "drizzle-orm"
+import { createHash, createHmac, timingSafeEqual } from "node:crypto"
+import { and, eq, inArray, like, sql } from "drizzle-orm"
 import { Config, Context, Data, Effect, Layer, Option, Predicate, Ref, Schedule, Schema } from "effect"
-import { type Site, StripeConnectFailed, type StripeRoute, type StripeStatus } from "../shared/Api.ts"
+import { type Site, type StripeAccount, StripeConnectFailed, type StripeRoute, type StripeStatus } from "../shared/Api.ts"
 import { Db } from "./db/Db.ts"
 import { payments, settings } from "./db/schema.ts"
 import { Payments, type StripePayment, toMoney } from "./Payments.ts"
@@ -26,19 +27,21 @@ const day = 86_400_000
 const importDays = 90
 const syncEvery = "15 minutes"
 
-const keys = {
+// Each account is a settings row, `stripe_account:<id>`, holding a Connection.
+const accountPrefix = "stripe_account:"
+// product id → site id, and the fallback site, across every account
+const routesKey = "stripe_routes"
+
+// Before several accounts, the one connection lived in these rows.
+const legacyKeys = {
   key: "stripe_key",
   account: "stripe_account",
   webhookId: "stripe_webhook_id",
   webhookSecret: "stripe_webhook_secret",
   webhookError: "stripe_webhook_error",
-  routes: "stripe_routes",
   products: "stripe_products",
   syncedUntil: "stripe_synced_until"
 } as const
-
-// Kept across key changes: where products go, and the product names.
-const connectionKeys = [keys.key, keys.account, keys.webhookId, keys.webhookSecret, keys.webhookError, keys.syncedUntil]
 
 // Stripe's API
 
@@ -98,6 +101,7 @@ const Products = Schema.Array(Product)
 type Product = typeof Product.Type
 
 const Account = Schema.Struct({
+  id: Schema.optional(Schema.String),
   email: Schema.optional(Schema.NullOr(Schema.String)),
   settings: Schema.optional(Schema.NullOr(Schema.Struct({
     dashboard: Schema.optional(Schema.NullOr(Schema.Struct({ display_name: Schema.optional(Schema.NullOr(Schema.String)) })))
@@ -188,7 +192,37 @@ const RoutingJson = Schema.fromJsonString(Schema.Struct({
 const decodeRouting = Schema.decodeUnknownOption(RoutingJson)
 const encodeRouting = Schema.encodeSync(RoutingJson)
 const decodeProducts = Schema.decodeUnknownOption(Schema.fromJsonString(Products))
-const encodeProducts = Schema.encodeSync(Schema.fromJsonString(Products))
+
+// One connected account: its key, its webhook, the products it sells and how
+// far its charges are synced.
+const Connection = Schema.Struct({
+  id: Schema.String,
+  name: Schema.NullOr(Schema.String),
+  key: Schema.String,
+  webhookId: Schema.NullOr(Schema.String),
+  webhookSecret: Schema.NullOr(Schema.String),
+  webhookError: Schema.NullOr(Schema.String),
+  syncedUntil: Schema.NullOr(Schema.Number),
+  products: Products
+})
+type Connection = typeof Connection.Type
+const decodeConnection = Schema.decodeUnknownOption(Schema.fromJsonString(Connection))
+const encodeConnection = Schema.encodeSync(Schema.fromJsonString(Connection))
+
+// A key that can't read its account still needs a stable id.
+const keyId = (key: string) => `key_${createHash("sha256").update(key).digest("hex").slice(0, 12)}`
+
+// Which account a webhook call is from: the one whose secret signed it.
+export const signedBy = <C extends { readonly webhookSecret: string | null }>(
+  connections: ReadonlyArray<C>,
+  body: string,
+  header: string | undefined,
+  now: number
+): C | "notConnected" | "badSignature" => {
+  const listening = connections.filter((connection) => connection.webhookSecret !== null)
+  if (listening.length === 0) return "notConnected"
+  return listening.find((connection) => verifyStripeSignature(connection.webhookSecret!, body, header, now)) ?? "badSignature"
+}
 
 interface Facts {
   readonly product: string | null
@@ -285,16 +319,19 @@ interface SyncState {
   readonly error: string | null
 }
 
+const idle: SyncState = { syncing: false, synced: 0, error: null }
+
 export class Stripe extends Context.Service<Stripe, {
   readonly status: Effect.Effect<StripeStatus>
-  // `origin` is where Stripe can reach this server, for the webhook.
+  // Adds an account, or replaces the key of one already connected. `origin`
+  // is where Stripe can reach this server, for the webhook.
   readonly connect: (key: string, origin: string) => Effect.Effect<StripeStatus, StripeConnectFailed>
-  readonly disconnect: Effect.Effect<StripeStatus>
+  readonly disconnect: (account: string) => Effect.Effect<StripeStatus>
   readonly setRoutes: (
     routes: ReadonlyArray<{ readonly product: string; readonly site: string | null }>,
     fallback: string | null
   ) => Effect.Effect<StripeStatus>
-  // Starts a sync of the charges since the last one, unless one runs.
+  // Starts a sync of each account's charges since its last one, unless one runs.
   readonly sync: Effect.Effect<StripeStatus>
   // Takes a webhook call: the raw body and its Stripe-Signature header.
   readonly webhook: (body: string, signature: string | undefined) => Effect.Effect<void, WebhookRejection>
@@ -308,10 +345,6 @@ export class Stripe extends Context.Service<Stripe, {
       const scope = yield* Effect.scope
       const publicUrl = yield* Config.option(Config.String("PUBLIC_URL"))
 
-      const read = Effect.fnUntraced(function* () {
-        const rows = yield* db.select().from(settings).where(inArray(settings.key, Object.values(keys))).pipe(Effect.orDie)
-        return new Map(rows.map((row) => [row.key, row.value]))
-      })
       const write = (values: ReadonlyArray<readonly [string, string]>) =>
         values.length === 0
           ? Effect.void
@@ -322,19 +355,74 @@ export class Stripe extends Context.Service<Stripe, {
             .pipe(Effect.asVoid, Effect.orDie)
       const forget = (names: ReadonlyArray<string>) => db.delete(settings).where(inArray(settings.key, [...names])).pipe(Effect.asVoid, Effect.orDie)
 
-      const routingOf = (stored: ReadonlyMap<string, string>): Routing =>
-        Option.match(decodeRouting(stored.get(keys.routes) ?? ""), {
-          onNone: () => ({ products: new Map(), fallback: null }),
-          onSome: (parsed) => ({ products: new Map(parsed.products), fallback: parsed.fallback })
+      const connections = Effect.gen(function* () {
+        const rows = yield* db.select().from(settings).where(like(settings.key, `${accountPrefix}%`)).pipe(Effect.orDie)
+        return rows
+          .flatMap((row) => Option.toArray(decodeConnection(row.value)))
+          .sort((a, b) => (a.name ?? a.id).localeCompare(b.name ?? b.id))
+      })
+      const findConnection = (id: string) => connections.pipe(Effect.map((all) => all.find((connection) => connection.id === id)))
+      const saveConnection = (connection: Connection) => write([[`${accountPrefix}${connection.id}`, encodeConnection(connection)]])
+      // Changes a stored account, unless it was disconnected meanwhile.
+      const updateConnection = (id: string, change: (connection: Connection) => Connection) =>
+        findConnection(id).pipe(Effect.flatMap((found) => (found === undefined ? Effect.void : saveConnection(change(found)))))
+
+      const routing = Effect.gen(function* () {
+        const rows = yield* db.select().from(settings).where(eq(settings.key, routesKey)).pipe(Effect.orDie)
+        return Option.match(decodeRouting(rows[0]?.value ?? ""), {
+          onNone: (): Routing => ({ products: new Map(), fallback: null }),
+          onSome: (parsed): Routing => ({ products: new Map(parsed.products), fallback: parsed.fallback })
+        })
+      })
+
+      // The account a key belongs to, when the key may read it.
+      const accountOf = (key: string) =>
+        callStripe(key, "GET", "/v1/account", [], Account).pipe(
+          Effect.map((found) => ({
+            id: found.id ?? keyId(key),
+            name: found.settings?.dashboard?.display_name ?? found.business_profile?.name ?? found.email ?? null
+          })),
+          Effect.orElseSucceed(() => ({ id: keyId(key), name: null }))
+        )
+
+      // The single connection from before several accounts becomes the first account.
+      const legacy = yield* db.select().from(settings).where(inArray(settings.key, Object.values(legacyKeys))).pipe(Effect.orDie)
+      const old = new Map(legacy.map((row) => [row.key, row.value]))
+      const oldKey = old.get(legacyKeys.key)
+      if (oldKey !== undefined) {
+        const account = yield* accountOf(oldKey).pipe(
+          Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.succeed({ id: keyId(oldKey), name: null }) })
+        )
+        const syncedUntil = Number(old.get(legacyKeys.syncedUntil))
+        yield* saveConnection({
+          id: account.id,
+          name: old.get(legacyKeys.account) ?? account.name,
+          key: oldKey,
+          webhookId: old.get(legacyKeys.webhookId) ?? null,
+          webhookSecret: old.get(legacyKeys.webhookSecret) ?? null,
+          webhookError: old.get(legacyKeys.webhookError) ?? null,
+          syncedUntil: Number.isFinite(syncedUntil) && syncedUntil > 0 ? syncedUntil : null,
+          products: Option.getOrElse(decodeProducts(old.get(legacyKeys.products) ?? ""), (): ReadonlyArray<Product> => [])
+        })
+      }
+      if (legacy.length > 0) yield* forget(Object.values(legacyKeys))
+
+      // Each account's sync, by account id.
+      const states = yield* Ref.make<ReadonlyMap<string, SyncState>>(new Map())
+      const stateOf = (id: string) => Ref.get(states).pipe(Effect.map((all) => all.get(id) ?? idle))
+      const setState = (id: string, change: (state: SyncState) => SyncState) =>
+        Ref.update(states, (all) => new Map(all).set(id, change(all.get(id) ?? idle)))
+      const dropState = (id: string) =>
+        Ref.update(states, (all) => {
+          const next = new Map(all)
+          next.delete(id)
+          return next
         })
 
-      const state = yield* Ref.make<SyncState>({ syncing: false, synced: 0, error: null })
-
       const status = Effect.gen(function* () {
-        const stored = yield* read()
-        const key = stored.get(keys.key)
-        const routing = routingOf(stored)
-        const products = Option.getOrElse(decodeProducts(stored.get(keys.products) ?? ""), (): ReadonlyArray<Product> => [])
+        const all = yield* connections
+        const { products: routed, fallback } = yield* routing
+        const current = yield* Ref.get(states)
         const since = Date.now() - 30 * day
         const [perProduct, unrouted] = yield* Effect.all([
           db.all<{ product: string | null; currency: string; n: number; minor: number }>(sql`
@@ -344,32 +432,41 @@ export class Stripe extends Context.Service<Stripe, {
             select currency, count(*) as n, sum(amount - refunded) as minor from ${payments}
             where source = 'stripe' and site_id = '' and ts >= ${since} group by currency`)
         ]).pipe(Effect.orDie)
-        const names = new Map(products.map((product) => [product.id, product.name]))
-        const ids = new Set([...products.map((product) => product.id), ...perProduct.flatMap((row) => (row.product === null ? [] : [row.product]))])
+        const products = new Map<string, { readonly name: string; readonly account: string }>()
+        for (const connection of all) {
+          for (const product of connection.products) products.set(product.id, { name: product.name, account: connection.name ?? connection.id })
+        }
+        const ids = new Set([...products.keys(), ...perProduct.flatMap((row) => (row.product === null ? [] : [row.product]))])
         const routes: Array<StripeRoute> = [...ids].map((id) => {
           const rows = perProduct.filter((row) => row.product === id)
           return {
             product: id,
-            name: names.get(id) ?? id,
-            site: routing.products.get(id) ?? null,
+            name: products.get(id)?.name ?? id,
+            account: products.get(id)?.account ?? null,
+            site: routed.get(id) ?? null,
             payments: rows.reduce((n, row) => n + row.n, 0),
             revenue: toMoney(rows)
           }
         }).sort((a, b) => b.payments - a.payments || a.name.localeCompare(b.name))
-        const current = yield* Ref.get(state)
-        const syncedUntil = Number(stored.get(keys.syncedUntil))
+        const accounts = all.map((connection): StripeAccount => {
+          const sync = current.get(connection.id) ?? idle
+          return {
+            id: connection.id,
+            name: connection.name,
+            livemode: connection.key.includes("_live_"),
+            webhook: connection.webhookSecret !== null,
+            webhookError: connection.webhookError,
+            syncing: sync.syncing,
+            synced: sync.synced,
+            lastSync: connection.syncedUntil,
+            error: sync.error
+          }
+        })
         return {
-          connected: key !== undefined,
-          account: stored.get(keys.account) ?? null,
-          livemode: key?.includes("_live_") ?? false,
-          webhook: stored.get(keys.webhookSecret) !== undefined,
-          webhookError: stored.get(keys.webhookError) ?? null,
-          syncing: current.syncing,
-          synced: current.synced,
-          lastSync: Number.isFinite(syncedUntil) && syncedUntil > 0 ? syncedUntil : null,
-          error: current.error,
+          connected: accounts.length > 0,
+          accounts,
           routes,
-          fallback: routing.fallback,
+          fallback,
           unrouted: { payments: unrouted.reduce((n, row) => n + row.n, 0), revenue: toMoney(unrouted) }
         } satisfies StripeStatus
       })
@@ -417,8 +514,7 @@ export class Stripe extends Context.Service<Stripe, {
 
       // Re-routes every stored Stripe charge, after the routes or sites change.
       const reroute = Effect.fnUntraced(function* () {
-        const stored = yield* read()
-        const routing = routingOf(stored)
+        const current = yield* routing
         const siteList = yield* sites.list
         const rows = yield* db
           .select({ id: payments.id, siteId: payments.siteId, product: payments.product, domain: payments.domain, siteHint: payments.siteHint })
@@ -426,7 +522,7 @@ export class Stripe extends Context.Service<Stripe, {
           .where(eq(payments.source, "stripe"))
           .pipe(Effect.orDie)
         for (const row of rows) {
-          const siteId = routeCharge(row, routing, siteList)
+          const siteId = routeCharge(row, current, siteList)
           if (siteId === row.siteId) continue
           yield* db
             .update(payments)
@@ -437,11 +533,11 @@ export class Stripe extends Context.Service<Stripe, {
         yield* payments_.linkEmails
       })
 
-      const runSync = Effect.fnUntraced(function* (key: string, since: number) {
+      const runSync = Effect.fnUntraced(function* (connection: Connection, since: number) {
+        const { id, key } = connection
         const started = Date.now()
-        yield* Ref.set(state, { syncing: true, synced: 0, error: null })
-        const stored = yield* read()
-        const routing = routingOf(stored)
+        yield* setState(id, () => ({ syncing: true, synced: 0, error: null }))
+        const current = yield* routing
         const siteList = yield* sites.list
         const created = String(Math.floor(since / 1000))
 
@@ -450,7 +546,6 @@ export class Stripe extends Context.Service<Stripe, {
         yield* eachPage(key, "/v1/products", [], Product, (items) => Effect.sync(() => products.push(...items))).pipe(
           Effect.catch(() => Effect.void)
         )
-        if (products.length > 0) yield* write([[keys.products, encodeProducts(products)]])
 
         // Checkout sessions in the window, so most charges need no lookup.
         const byPaymentIntent = new Map<string, Session>()
@@ -470,30 +565,31 @@ export class Stripe extends Context.Service<Stripe, {
 
         yield* eachPage(key, "/v1/charges", [["created[gte]", created], ["expand[]", "data.invoice"]], Charge, (items) =>
           Effect.forEach(items, (charge) =>
-            save(charge, lookups, routing, siteList).pipe(
-              Effect.flatMap((saved) => (saved ? Ref.update(state, (s) => ({ ...s, synced: s.synced + 1 })) : Effect.void))
+            save(charge, lookups, current, siteList).pipe(
+              Effect.flatMap((saved) => (saved ? setState(id, (s) => ({ ...s, synced: s.synced + 1 })) : Effect.void))
             ), { discard: true }))
         yield* payments_.linkEmails
-        yield* write([[keys.syncedUntil, String(started)]])
-      }, (effect) =>
+        yield* updateConnection(id, (stored) => ({ ...stored, syncedUntil: started, products: products.length > 0 ? products : stored.products }))
+      }, (effect, connection) =>
         effect.pipe(
-          Effect.tap(() => Ref.update(state, (s) => ({ ...s, syncing: false }))),
-          Effect.catch((error: StripeApiError) => Ref.update(state, (s) => ({ ...s, syncing: false, error: error.message }))),
-          Effect.onInterrupt(() => Ref.update(state, (s) => ({ ...s, syncing: false })))
+          Effect.tap(() => setState(connection.id, (s) => ({ ...s, syncing: false }))),
+          Effect.catch((error: StripeApiError) => setState(connection.id, (s) => ({ ...s, syncing: false, error: error.message }))),
+          Effect.onInterrupt(() => setState(connection.id, (s) => ({ ...s, syncing: false })))
         ))
 
-      // Starts a sync in the background, unless one runs or Stripe isn't connected.
-      const startSync = (since: Option.Option<number>) =>
+      // Starts a background sync of each account (or just `only`), skipping
+      // any that already syncs.
+      const startSync = (since: Option.Option<number>, only?: string) =>
         Effect.gen(function* () {
-          if ((yield* Ref.get(state)).syncing) return
-          const stored = yield* read()
-          const key = stored.get(keys.key)
-          if (key === undefined) return
-          const last = Number(stored.get(keys.syncedUntil))
-          // A day of overlap catches charges created just before the last sync finished.
-          const from = Option.getOrElse(since, () => (Number.isFinite(last) && last > 0 ? last - day : Date.now() - importDays * day))
-          yield* Ref.update(state, (s) => ({ ...s, syncing: true }))
-          yield* runSync(key, from).pipe(Effect.forkIn(scope))
+          for (const connection of yield* connections) {
+            if (only !== undefined && connection.id !== only) continue
+            if ((yield* stateOf(connection.id)).syncing) continue
+            // A day of overlap catches charges created just before the last sync finished.
+            const from = Option.getOrElse(since, () =>
+              connection.syncedUntil !== null ? connection.syncedUntil - day : Date.now() - importDays * day)
+            yield* setState(connection.id, (s) => ({ ...s, syncing: true }))
+            yield* runSync(connection, from).pipe(Effect.forkIn(scope))
+          }
         })
 
       yield* startSync(Option.none()).pipe(
@@ -502,10 +598,12 @@ export class Stripe extends Context.Service<Stripe, {
         Effect.forkScoped
       )
 
-      const deleteWebhook = (key: string, id: string | undefined) =>
-        id === undefined
+      const deleteWebhook = (connection: Connection) =>
+        connection.webhookId === null
           ? Effect.void
-          : callStripe(key, "DELETE", `/v1/webhook_endpoints/${encodeURIComponent(id)}`, [], Schema.Struct({ id: Schema.String })).pipe(Effect.ignore)
+          : callStripe(connection.key, "DELETE", `/v1/webhook_endpoints/${encodeURIComponent(connection.webhookId)}`, [], Schema.Struct({ id: Schema.String })).pipe(
+            Effect.ignore
+          )
 
       const connect = Effect.fn("Stripe.connect")(function* (input: string, origin: string) {
         const key = input.trim()
@@ -516,14 +614,11 @@ export class Stripe extends Context.Service<Stripe, {
         yield* callStripe(key, "GET", "/v1/charges", [["limit", "1"]], list(Schema.Struct({ id: Schema.String }))).pipe(
           Effect.mapError((error) => new StripeConnectFailed({ message: `Stripe refused the key: ${error.message}` }))
         )
-        const account = yield* callStripe(key, "GET", "/v1/account", [], Account).pipe(
-          Effect.map((found) => found.settings?.dashboard?.display_name ?? found.business_profile?.name ?? found.email ?? null),
-          Effect.orElseSucceed(() => null)
-        )
+        const account = yield* accountOf(key)
 
-        const before = yield* read()
-        const oldKey = before.get(keys.key)
-        if (oldKey !== undefined) yield* deleteWebhook(oldKey, before.get(keys.webhookId))
+        // A new key for an account already connected replaces the old one.
+        const before = yield* findConnection(account.id)
+        if (before !== undefined) yield* deleteWebhook(before)
 
         const base = Option.getOrElse(publicUrl, () => origin).replace(/\/$/, "")
         const reachable = base.startsWith("https://") && !/^https:\/\/(localhost|127\.|\[::1\])/.test(base)
@@ -542,30 +637,38 @@ export class Stripe extends Context.Service<Stripe, {
             WebhookEndpoint
           ).pipe(Effect.result)
           : undefined
+        const listening = webhook !== undefined && webhook._tag === "Success" && webhook.success.secret !== undefined
+          ? { id: webhook.success.id, secret: webhook.success.secret }
+          : undefined
 
-        yield* forget(connectionKeys)
-        yield* write([
-          [keys.key, key],
-          ...(account === null ? [] : [[keys.account, account] as const]),
-          ...(webhook === undefined
-            ? [[keys.webhookError, "Stripe can only call a public https address, so new charges arrive with the sync every 15 minutes."] as const]
-            : webhook._tag === "Success" && webhook.success.secret !== undefined
-            ? [[keys.webhookId, webhook.success.id] as const, [keys.webhookSecret, webhook.success.secret] as const]
-            : [[keys.webhookError, webhook._tag === "Failure"
-              ? `Couldn't add the webhook (${webhook.failure.message}), so new charges arrive with the sync every 15 minutes.`
-              : "Couldn't add the webhook, so new charges arrive with the sync every 15 minutes."] as const])
-        ])
-        yield* Ref.set(state, { syncing: false, synced: 0, error: null })
-        yield* startSync(Option.some(Date.now() - importDays * day))
+        yield* saveConnection({
+          id: account.id,
+          name: account.name ?? before?.name ?? null,
+          key,
+          webhookId: listening?.id ?? null,
+          webhookSecret: listening?.secret ?? null,
+          webhookError: listening !== undefined
+            ? null
+            : webhook === undefined
+            ? "Stripe can only call a public https address, so new charges arrive with the sync every 15 minutes."
+            : webhook._tag === "Failure"
+            ? `Couldn't add the webhook (${webhook.failure.message}), so new charges arrive with the sync every 15 minutes.`
+            : "Couldn't add the webhook, so new charges arrive with the sync every 15 minutes.",
+          syncedUntil: null,
+          products: before?.products ?? []
+        })
+        yield* setState(account.id, () => idle)
+        yield* startSync(Option.some(Date.now() - importDays * day), account.id)
         return yield* status
       })
 
-      const disconnect = Effect.gen(function* () {
-        const stored = yield* read()
-        const key = stored.get(keys.key)
-        if (key !== undefined) yield* deleteWebhook(key, stored.get(keys.webhookId))
-        yield* forget(connectionKeys)
-        yield* Ref.set(state, { syncing: false, synced: 0, error: null })
+      const disconnect = Effect.fn("Stripe.disconnect")(function* (id: string) {
+        const connection = yield* findConnection(id)
+        if (connection !== undefined) {
+          yield* deleteWebhook(connection)
+          yield* forget([`${accountPrefix}${connection.id}`])
+          yield* dropState(connection.id)
+        }
         return yield* status
       })
 
@@ -573,7 +676,7 @@ export class Stripe extends Context.Service<Stripe, {
         routes: ReadonlyArray<{ readonly product: string; readonly site: string | null }>,
         fallback: string | null
       ) {
-        yield* write([[keys.routes, encodeRouting({
+        yield* write([[routesKey, encodeRouting({
           products: routes.flatMap((route) => (route.site === null ? [] : [[route.product, route.site] as const])),
           fallback
         })]])
@@ -584,18 +687,15 @@ export class Stripe extends Context.Service<Stripe, {
       const sync = startSync(Option.none()).pipe(Effect.andThen(status))
 
       const webhook = Effect.fn("Stripe.webhook")(function* (body: string, signature: string | undefined) {
-        const stored = yield* read()
-        const key = stored.get(keys.key)
-        const secret = stored.get(keys.webhookSecret)
-        if (key === undefined || secret === undefined) return yield* Effect.fail<WebhookRejection>("notConnected")
-        if (!verifyStripeSignature(secret, body, signature, Date.now())) return yield* Effect.fail<WebhookRejection>("badSignature")
+        const from = signedBy(yield* connections, body, signature, Date.now())
+        if (from === "notConnected" || from === "badSignature") return yield* Effect.fail<WebhookRejection>(from)
         // Anything else is answered 200 and ignored, so Stripe doesn't retry it.
         const event = Option.getOrUndefined(decodeEvent(body))
         if (event === undefined || !event.type.startsWith("charge.")) return
         const charge = Option.getOrUndefined(decodeCharge(event.data.object))
         if (charge === undefined) return
-        const lookups = makeLookups(key, { byPaymentIntent: new Map(), bySubscription: new Map() })
-        yield* save(charge, lookups, routingOf(stored), yield* sites.list)
+        const lookups = makeLookups(from.key, { byPaymentIntent: new Map(), bySubscription: new Map() })
+        yield* save(charge, lookups, yield* routing, yield* sites.list)
       })
 
       return Stripe.of({ status, connect, disconnect, setRoutes, sync, webhook })

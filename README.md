@@ -166,7 +166,9 @@ It reads the OS and whether it is a phone, tablet or Mac by itself, and keeps it
 
 The All sites view shows each site's visitors, trend, revenue and live visitors, and the Stripe connection.
 
-**Stripe.** Click Connect Stripe and paste a restricted key with Charges, Invoices, Checkout Sessions and Products set to Read, and Webhook Endpoints to Write. smolstat imports the last 90 days of charges, adds a webhook when Stripe can reach it over https, and checks for new charges every 15 minutes either way. One key feeds every site. Each charge goes to:
+**Stripe.** Click Connect Stripe and paste a restricted key with Charges, Invoices, Checkout Sessions and Products set to Read, and Webhook Endpoints to Write. smolstat imports the last 90 days of charges, adds a webhook when Stripe can reach it over https, and checks for new charges every 15 minutes either way. Each account's charges feed every site.
+
+Several Stripe accounts, such as an organization's, each need their own key, since a restricted key belongs to one account: switch to the account in Stripe, create the key, and click Add account. A new key for an account already connected replaces its old key. Each charge goes to:
 
 1. the site named by `site` in the charge's, subscription's or checkout's metadata,
 2. else the site its product is routed to (the table under All sites),

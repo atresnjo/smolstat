@@ -1,12 +1,12 @@
 // Every site at once: a card per site with its visitors, trend, revenue and
-// who is on it now, and the server's Stripe connection, which feeds every
-// site's revenue and decides which site each charge belongs to.
+// who is on it now, and the server's Stripe accounts, which feed every site's
+// revenue, and the routes that decide which site each charge belongs to.
 import { Command, Component, UiSchema, type View as UiView } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Dialog, Input } from "@effect/ui-kit"
 import { Effect, Layer, Match, Schema } from "effect"
 import { AsyncResult } from "effect/reactivity"
-import type { Money, Range, SiteSummary, StripeStatus } from "../../shared/Api.ts"
+import type { Money, Range, SiteSummary, StripeAccount, StripeStatus } from "../../shared/Api.ts"
 import { formatMoney } from "../../shared/money.ts"
 import { Dropdown } from "../Dropdown.ts"
 import { ApiClient, GetStripe, GetSummary, RevenueTag, StripeTag } from "../queries.ts"
@@ -40,7 +40,7 @@ export const AllSitesMessage = UiSchema.TaggedEnum({
   // Every route, with the one just picked changed.
   PickedRoutes: { routes: Schema.Array(Schema.Struct({ product: Schema.String, site: Schema.NullOr(Schema.String) })), fallback: Schema.NullOr(Schema.String) },
   ClickedSync: {},
-  ClickedDisconnect: {},
+  ClickedDisconnect: { account: Schema.String },
   // A command finished; the queries it invalidated bring the news.
   Finished: {}
 })
@@ -103,14 +103,14 @@ export class SyncStripe extends Command.Service<SyncStripe>()("smolstat/SyncStri
 }
 
 export class DisconnectStripe extends Command.Service<DisconnectStripe>()("smolstat/DisconnectStripe", {
-  args: {},
+  args: { account: Schema.String },
   success: AllSitesMessage,
   invalidates: () => [StripeTag]
 }) {
   static readonly layer = this.toLayer(
     Effect.gen(function* () {
       const client = yield* ApiClient
-      return () => client.stripe.disconnect().pipe(Effect.ignore, Effect.as(AllSitesMessage.Finished()))
+      return ({ account }) => client.stripe.disconnect({ payload: { account } }).pipe(Effect.ignore, Effect.as(AllSitesMessage.Finished()))
     })
   ).pipe(Layer.provide(ApiClient.layer))
 }
@@ -122,8 +122,8 @@ const AllSitesDef = Html.component({
     connectOpen: Schema.Boolean,
     key: Schema.String,
     connectError: Schema.NullOr(Schema.String),
-    // Disconnecting takes a second click.
-    confirmDisconnect: Schema.Boolean
+    // The account whose Disconnect was clicked once: it takes a second click.
+    confirmDisconnect: Schema.NullOr(Schema.String)
   }),
   message: AllSitesMessage,
   events: AllSitesEvents,
@@ -298,6 +298,9 @@ const ConnectSteps = (h: H, model: Model, connecting: boolean) => {
             .attr("rel", "noreferrer")
             .class(cls.button, "h-9 text-[14px] text-ink-2")
             .children("Test mode", Icon(h, "external-link", "size-3.5"))
+        ),
+        h.p.class("text-[13px] text-ink-3").children(
+          "In a Stripe organization, switch to the account first: each account needs its own key. Add the others the same way."
         )
       ),
       Step(
@@ -328,7 +331,7 @@ const ConnectSteps = (h: H, model: Model, connecting: boolean) => {
 }
 
 // The connect button and the dialog it opens.
-const ConnectDialog = (h: H, model: Model, connecting: boolean, label: string) =>
+const ConnectDialog = (h: H, model: Model, connecting: boolean, label: string, triggerClass: string = cls.primary) =>
   Dialog(h, {
     key: "connect",
     props: { open: model.connectOpen },
@@ -339,7 +342,7 @@ const ConnectDialog = (h: H, model: Model, connecting: boolean, label: string) =
     },
     view: (dialog) =>
       h.span.class("contents").children(
-        dialog.trigger(h.button.attr("type", "button").class(cls.primary)).children(StripeMark(h), label),
+        dialog.trigger(h.button.attr("type", "button").class(triggerClass)).children(StripeMark(h, "size-4 text-[10px]"), label),
         dialog.portal(h.div)?.children(
           dialog.backdrop(
             h.div.class(
@@ -374,7 +377,7 @@ const NotConnected = (h: H, model: Model, connecting: boolean) =>
     h.div.class("grid min-w-0 flex-1 gap-1").children(
       h.p.class("font-medium").children("See what each app makes, and who pays"),
       h.p.class("text-[14px] text-ink-2").children(
-        "Connect Stripe once: one read-only key covers every site. Other providers can post to ",
+        "One read-only key per Stripe account covers every site. Other providers can post to ",
         h.code.class("font-mono text-[13px]").children("/api/payments/:site"),
         " or call ",
         h.code.class("font-mono text-[13px]").children("smolstat.payment()"),
@@ -391,6 +394,8 @@ const RoutesTable = (h: H, stripe: StripeStatus, summaries: ReadonlyArray<SiteSu
   const td = "border-b border-line/70 px-4 py-2.5 align-middle"
   const sites = siteItems(summaries)
   const current = stripe.routes.map((route) => ({ product: route.product, site: route.site }))
+  // With several accounts, each product says which one sells it.
+  const showAccount = stripe.accounts.length > 1
   const pickRoute = (product: string, value: string) =>
     AllSitesMessage.PickedRoutes({
       routes: current.map((route) => (route.product === product ? { product, site: value === auto ? null : value } : route)),
@@ -410,7 +415,10 @@ const RoutesTable = (h: H, stripe: StripeStatus, summaries: ReadonlyArray<SiteSu
           h.tr.key(route.product).children(
             h.td.class(td).children(
               h.div.class("truncate font-medium").children(route.name),
-              h.div.class("truncate font-mono text-[12px] text-ink-3").children(route.product)
+              h.div.class("truncate text-[12px] text-ink-3").children(
+                showAccount && route.account !== null && h.span.children(`${route.account} · `),
+                h.span.class("font-mono").children(route.product)
+              )
             ),
             h.td.class(td).children(
               Dropdown(h, {
@@ -458,46 +466,67 @@ const RoutesTable = (h: H, stripe: StripeStatus, summaries: ReadonlyArray<SiteSu
   )
 }
 
-const Connected = (h: H, model: Model, stripe: StripeStatus, summaries: ReadonlyArray<SiteSummary>, syncing: boolean) => {
-  const state = stripe.syncing
-    ? `Importing… ${formatCount(stripe.synced)} charges`
-    : stripe.lastSync === null
+const accountName = (account: StripeAccount) => account.name ?? account.id
+
+const AccountRow = (h: H, model: Model, account: StripeAccount) => {
+  const state = account.syncing
+    ? `Importing… ${formatCount(account.synced)} charges`
+    : account.lastSync === null
     ? "Not synced yet"
-    : `Synced ${timeAgo(stripe.lastSync)}`
+    : `Synced ${timeAgo(account.lastSync)}`
+  const confirming = model.confirmDisconnect === account.id
+  return h.li.key(account.id).class("grid gap-1.5 border-b border-line px-4 py-3").children(
+    h.div.class("flex flex-wrap items-center gap-x-3 gap-y-1").children(
+      h.div.class("grid min-w-0 gap-0.5").children(
+        h.span.class("truncate font-medium").children(accountName(account)),
+        account.name !== null && h.span.class("truncate font-mono text-[12px] text-ink-3").children(account.id)
+      ),
+      h.span.class("inline-flex items-center gap-1.5 text-[13px] font-medium", account.error === null ? "text-good" : "text-bad").children(
+        h.span.class("size-2 rounded-full", account.error === null ? "bg-good" : "bg-bad"),
+        account.livemode ? "Live" : "Test mode"
+      ),
+      h.span.class("text-[13px] text-ink-3").children(state, account.webhook ? " · webhook on" : ""),
+      h.button
+        .attr("type", "button")
+        .attr("aria-label", confirming ? `Click again to disconnect ${accountName(account)}` : `Disconnect ${accountName(account)}`)
+        .class(confirming ? cls.danger : cls.button, "ml-auto h-8 text-[13.5px]")
+        .on("click", AllSitesMessage.ClickedDisconnect({ account: account.id }))
+        .children(confirming ? "Click again to disconnect" : "Disconnect")
+    ),
+    (account.error !== null || account.webhookError !== null) &&
+      h.p
+        .class("flex items-start gap-2 text-[13px]", account.error !== null ? "text-bad" : "text-ink-2")
+        .children(
+          h.span.class("flex pt-0.5").children(Icon(h, "info", "size-3.5")),
+          account.error !== null ? `The last sync failed: ${account.error}` : account.webhookError
+        )
+  )
+}
+
+const Connected = (h: H, model: Model, stripe: StripeStatus, summaries: ReadonlyArray<SiteSummary>, busy: { connecting: boolean; syncing: boolean }) => {
+  const syncing = stripe.accounts.some((account) => account.syncing)
+  const count = stripe.accounts.length
   return h.section.class("grid min-w-0 grid-rows-[auto_1fr] rounded-2xl border border-line bg-frame px-[5px] pb-[5px]").children(
     h.header.class("flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-ink-3").children(
       StripeMark(h),
-      h.h2.class("text-[15px] font-normal text-ink-2").children(`Stripe · ${stripe.account ?? "connected"}`),
-      h.span.class("inline-flex items-center gap-1.5 text-[13px] font-medium text-good").children(
-        h.span.class("size-2 rounded-full bg-good"),
-        stripe.livemode ? "Connected" : "Connected · test mode"
+      h.h2.class("text-[15px] font-normal text-ink-2").children(
+        count === 1 ? `Stripe · ${accountName(stripe.accounts[0]!)}` : `Stripe · ${count} accounts`
       ),
-      h.span.class("text-[13px]").children(state),
       h.div.class("ml-auto flex items-center gap-2").children(
         h.button
           .attr("type", "button")
           .class(cls.button, "h-8 text-[13.5px]")
-          .disabled(syncing || stripe.syncing)
+          .disabled(busy.syncing || syncing)
           .on("click", AllSitesMessage.ClickedSync())
           .children(Icon(h, "refresh", "size-3.5"), "Sync now"),
-        h.button
-          .attr("type", "button")
-          .class(model.confirmDisconnect ? cls.danger : cls.button, "h-8 text-[13.5px]")
-          .on("click", AllSitesMessage.ClickedDisconnect())
-          .children(model.confirmDisconnect ? "Click again to disconnect" : "Disconnect")
+        ConnectDialog(h, model, busy.connecting, "Add account", `${cls.button} h-8 text-[13.5px]`)
       )
     ),
     h.div.class("grid min-w-0 rounded-xl border border-line bg-surface shadow-card").children(
-      (stripe.error !== null || stripe.webhookError !== null) &&
-        h.p
-          .class("flex items-start gap-2 border-b border-line px-4 py-2.5 text-[13.5px]", stripe.error !== null ? "text-bad" : "text-ink-2")
-          .children(
-            h.span.class("flex pt-0.5").children(Icon(h, "info", "size-3.5")),
-            stripe.error !== null ? `The last sync failed: ${stripe.error}` : stripe.webhookError
-          ),
+      h.ul.attr("aria-label", "Stripe accounts").children(...stripe.accounts.map((account) => AccountRow(h, model, account))),
       stripe.routes.length === 0 && stripe.unrouted.payments === 0
         ? h.div.class("grid gap-1 px-4 py-6 text-center").children(
-          h.p.class("font-medium").children(stripe.syncing ? "Importing your charges…" : "No charges in the last 90 days"),
+          h.p.class("font-medium").children(syncing ? "Importing your charges…" : "No charges in the last 90 days"),
           h.p.class("text-[14px] text-ink-2").children(
             "Charges go to the site named by their site metadata, or the site whose domain the checkout ran on. Products show here to route by hand."
           )
@@ -508,7 +537,7 @@ const Connected = (h: H, model: Model, stripe: StripeStatus, summaries: Readonly
 }
 
 export const AllSitesNoDeps = AllSitesDef.make({
-  init: () => ({ connectOpen: false, key: "", connectError: null, confirmDisconnect: false }),
+  init: () => ({ connectOpen: false, key: "", connectError: null, confirmDisconnect: null }),
   update: ($, message) =>
     Match.valueTags(message, {
       ClickedSite: ({ id }) => $.emit(AllSitesEvents.RequestedSite({ id })),
@@ -523,8 +552,10 @@ export const AllSitesNoDeps = AllSitesDef.make({
       FailedConnect: ({ reason }) => $.evolve({ connectError: reason }),
       PickedRoutes: ({ routes, fallback }) => $.run(SaveStripeRoutes.make({ routes, fallback })),
       ClickedSync: () => $.run(SyncStripe.make({})),
-      ClickedDisconnect: () =>
-        $.model.confirmDisconnect ? $.evolve({ confirmDisconnect: false }).run(DisconnectStripe.make({})) : $.evolve({ confirmDisconnect: true }),
+      ClickedDisconnect: ({ account }) =>
+        $.model.confirmDisconnect === account
+          ? $.evolve({ confirmDisconnect: null }).run(DisconnectStripe.make({ account }))
+          : $.evolve({ confirmDisconnect: account }),
       Finished: () => $.evolve({})
     }),
   view: (h, model) => {
@@ -543,7 +574,7 @@ export const AllSitesNoDeps = AllSitesDef.make({
             onInitial: () => null,
             onFailure: () => null,
             onSuccess: ({ value: stripe }) =>
-              stripe.connected ? Connected(h, model, stripe, sorted, busy.syncing) : NotConnected(h, model, busy.connecting)
+              stripe.connected ? Connected(h, model, stripe, sorted, busy) : NotConnected(h, model, busy.connecting)
           })
         )
       }

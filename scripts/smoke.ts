@@ -212,7 +212,9 @@ try {
 
   await step("Stripe starts disconnected and its webhook refuses unsigned calls", async () => {
     const status = await (await api("/api/stripe")).json()
-    if (status.connected !== false) throw new Error("Stripe is connected on a fresh server")
+    if (status.connected !== false || status.accounts?.length !== 0) throw new Error("Stripe is connected on a fresh server")
+    const disconnected = await api("/api/stripe/disconnect", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ account: "acct_none" }) })
+    expectStatus(disconnected, 200, "disconnecting an account that isn't connected")
     expectStatus(await fetch(`${base}/api/stripe`), 401, "/api/stripe signed out")
     expectStatus(await fetch(`${base}/api/stripe/webhook`, { method: "POST", body: "{}" }), 404, "webhook while disconnected")
   })

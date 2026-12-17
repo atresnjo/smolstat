@@ -142,7 +142,7 @@ const StripeHandlers = HttpApiBuilder.group(
     return handlers.handleAll({
       status: () => stripe.status,
       connect: ({ payload, request }) => stripe.connect(payload.key, originOf(request)),
-      disconnect: () => stripe.disconnect,
+      disconnect: ({ payload }) => stripe.disconnect(payload.account),
       routes: ({ payload }) => stripe.setRoutes(payload.routes, payload.fallback),
       sync: () => stripe.sync
     })
