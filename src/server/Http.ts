@@ -10,6 +10,7 @@ import { GeoIp } from "./GeoIp.ts"
 import { Ingest, type RequestInfo } from "./Ingest.ts"
 import { Live } from "./Live.ts"
 import { Payments } from "./Payments.ts"
+import { RevenueCat, revenueCatWebhookPath } from "./RevenueCat.ts"
 import { Rollups } from "./Rollups.ts"
 import { Sites } from "./Sites.ts"
 import { Stripe } from "./Stripe.ts"
@@ -149,8 +150,22 @@ const StripeHandlers = HttpApiBuilder.group(
   })
 )
 
+const RevenueCatHandlers = HttpApiBuilder.group(
+  Api,
+  "revenuecat",
+  Effect.fn(function* (handlers) {
+    const revenueCat = yield* RevenueCat
+    return handlers.handleAll({
+      status: ({ request }) => revenueCat.status(originOf(request)),
+      connect: ({ request }) => revenueCat.connect(originOf(request)),
+      disconnect: ({ request }) => revenueCat.disconnect(originOf(request)),
+      routes: ({ payload, request }) => revenueCat.setRoutes(payload.routes, payload.fallback, originOf(request))
+    })
+  })
+)
+
 const ApiRoutes = HttpApiBuilder.layer(Api).pipe(
-  Layer.provide([AuthHandlers, SitesHandlers, StatsHandlers, ExploreHandlers, RevenueHandlers, StripeHandlers])
+  Layer.provide([AuthHandlers, SitesHandlers, StatsHandlers, ExploreHandlers, RevenueHandlers, StripeHandlers, RevenueCatHandlers])
 )
 
 // Stripe posts charges here. The signature, made with the webhook's secret,
@@ -169,6 +184,25 @@ const StripeWebhookRoutes = HttpRouter.use(Effect.fnUntraced(function* (router) 
           status: rejection === "notConnected" ? 404 : 400
         }))
       )
+    ))
+}))
+
+// RevenueCat posts purchases here. The Authorization header smolstat made is
+// the authentication, so the path is public. Anything but 2xx makes
+// RevenueCat retry, so events smolstat skips are answered 200.
+const RevenueCatWebhookRoutes = HttpRouter.use(Effect.fnUntraced(function* (router) {
+  const revenueCat = yield* RevenueCat
+  const refusals = {
+    notConnected: [404, "RevenueCat isn't connected"],
+    unauthorized: [401, "Wrong Authorization header"],
+    badBody: [400, "Expected a RevenueCat event"]
+  } as const
+  yield* router.add("POST", revenueCatWebhookPath, (request) =>
+    request.text.pipe(
+      Effect.orElseSucceed(() => ""),
+      Effect.flatMap((body) => revenueCat.webhook(body, request.headers["authorization"])),
+      Effect.as(HttpServerResponse.empty({ status: 200 })),
+      Effect.catch((rejection) => Effect.succeed(HttpServerResponse.text(refusals[rejection][1], { status: refusals[rejection][0] })))
     ))
 }))
 
@@ -265,6 +299,7 @@ const publicPaths = new Set([
   "/api/auth/login",
   "/api/auth/logout",
   stripeWebhookPath,
+  revenueCatWebhookPath,
   ...assets.map((asset) => asset.path),
   ...viewPaths
 ])
@@ -293,11 +328,11 @@ const Guard = HttpRouter.middleware(
 )
 
 // Shared by the API, the MCP tools and ingest, so each is built once.
-const Services = Layer.mergeAll(Analytics.layer, Stripe.layer, GeoIp.layer, Auth.layer, Live.layer).pipe(
+const Services = Layer.mergeAll(Analytics.layer, Stripe.layer, RevenueCat.layer, GeoIp.layer, Auth.layer, Live.layer).pipe(
   Layer.provideMerge(Payments.layer),
   Layer.provideMerge(Layer.mergeAll(Sites.layer, Rollups.layer))
 )
 
-export const AppRoutes = Layer.mergeAll(ApiRoutes, McpRoutes, IngestRoutes, LiveRoutes, StripeWebhookRoutes, AssetRoutes, Guard).pipe(
+export const AppRoutes = Layer.mergeAll(ApiRoutes, McpRoutes, IngestRoutes, LiveRoutes, StripeWebhookRoutes, RevenueCatWebhookRoutes, AssetRoutes, Guard).pipe(
   Layer.provide(Services)
 )

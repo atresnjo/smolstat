@@ -8,6 +8,7 @@
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import type { Event as RevenueCatEvent } from "../src/server/RevenueCat.ts"
 
 const args = process.argv.slice(2)
 const urlFlag = args.indexOf("--url")
@@ -217,6 +218,45 @@ try {
     expectStatus(disconnected, 200, "disconnecting an account that isn't connected")
     expectStatus(await fetch(`${base}/api/stripe`), 401, "/api/stripe signed out")
     expectStatus(await fetch(`${base}/api/stripe/webhook`, { method: "POST", body: "{}" }), 404, "webhook while disconnected")
+  })
+
+  await step("RevenueCat's webhook records a purchase and its refund", async () => {
+    const hook = (authorization: string, event: RevenueCatEvent) =>
+      fetch(`${base}/api/revenuecat/webhook`, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization },
+        body: JSON.stringify({ api_version: "1.0", event })
+      })
+    expectStatus(await hook("Bearer x", { type: "TEST" }), 404, "webhook while disconnected")
+    const status = await (await api("/api/revenuecat/connect", { method: "POST" })).json()
+    if (status.connected !== true || !status.authorization?.startsWith("Bearer ")) throw new Error(`unexpected status ${JSON.stringify(status)}`)
+    expectStatus(await hook("Bearer wrong", { type: "TEST" }), 401, "webhook with a wrong Authorization")
+    expectStatus(await hook(status.authorization, { type: "TEST", app_id: "app1" }), 200, "test event")
+    const purchase = {
+      type: "INITIAL_PURCHASE",
+      app_id: "app1",
+      app_user_id: "user-1",
+      transaction_id: "rc-1",
+      product_id: "pro_monthly",
+      price: 9.99,
+      purchased_at_ms: Date.now(),
+      environment: "PRODUCTION",
+      store: "APP_STORE",
+      subscriber_attributes: { smolstat_site: { value: "smoke", updated_at_ms: Date.now() } }
+    }
+    expectStatus(await hook(status.authorization, purchase), 200, "purchase")
+    expectStatus(await hook(status.authorization, { ...purchase, environment: "SANDBOX", transaction_id: "rc-sandbox" }), 200, "sandbox purchase")
+    const revenue = await (await api("/api/revenue/smoke?range=24h")).json()
+    if (revenue.totals[0]?.amount !== 59.49 || revenue.payments !== 2) throw new Error(`the purchase isn't in the revenue: ${JSON.stringify(revenue)}`)
+    expectStatus(
+      await hook(status.authorization, { ...purchase, type: "CANCELLATION", cancel_reason: "CUSTOMER_SUPPORT", price: -9.99 }),
+      200,
+      "refund"
+    )
+    const refunded = await (await api("/api/revenue/smoke?range=24h")).json()
+    if (refunded.totals[0]?.amount !== 49.5) throw new Error(`the refund isn't subtracted: ${JSON.stringify(refunded)}`)
+    const after = await (await api("/api/revenuecat")).json()
+    if (after.routes[0]?.app !== "app1" || after.lastEvent?.type !== "CANCELLATION") throw new Error(`unexpected status ${JSON.stringify(after)}`)
   })
 
   await step("MCP answers with the API token", async () => {

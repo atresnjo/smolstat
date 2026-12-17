@@ -111,15 +111,15 @@ export const profiles = sqliteTable(
   ]
 )
 
-// Money a site took, recorded through POST /api/payments/:site or the SDK, or
-// imported from Stripe. A payment belongs to a person by user id, or by email
+// Money a site took, recorded through POST /api/payments/:site or the SDK,
+// imported from Stripe, or posted by RevenueCat's webhook. A payment belongs to a person by user id, or by email
 // when it has none: the person whose `email` trait matches.
 export const payments = sqliteTable(
   "payments",
   {
-    // "" for a Stripe charge no route sends to a site yet
+    // "" for a Stripe charge or RevenueCat purchase no route sends to a site yet
     siteId: text("site_id").notNull(),
-    // Yours, or Stripe's charge id. Recording the same id again replaces it.
+    // Yours, Stripe's charge id, or RevenueCat's transaction id. Recording the same id again replaces it.
     id: text("id").notNull(),
     ts: integer("ts").notNull(),
     // In the currency's minor unit, such as cents.
@@ -131,10 +131,11 @@ export const payments = sqliteTable(
     // lower case
     email: text("email"),
     description: text("description"),
-    // "api" or "stripe"
+    // "api", "stripe" or "revenuecat"
     source: text("source").notNull(),
-    // Stripe only, for routing the charge to a site: the product bought, the
-    // host of the checkout's success URL, and a `site` set in its metadata.
+    // For routing a provider's payment to a site. Stripe: the product bought,
+    // the host of the checkout's success URL, and a `site` set in its
+    // metadata. RevenueCat: the app, and the `smolstat_site` attribute.
     product: text("product"),
     domain: text("domain"),
     siteHint: text("site_hint")
