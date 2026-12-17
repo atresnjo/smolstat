@@ -197,6 +197,19 @@ try {
     }
   })
 
+  await step("an identified person's events show their email", async () => {
+    const sent = await fetch(`${base}/api/event`, {
+      method: "POST",
+      headers: { "content-type": "text/plain", "user-agent": browser },
+      body: JSON.stringify({ s: "smoke", n: "upgrade", u: "https://smoke.test/", i: "user-1" })
+    })
+    expectStatus(sent, 202, "identified event")
+    await waitFor(async () => {
+      const events = await (await api("/api/events/smoke?range=24h&name=upgrade")).json()
+      return events.rows[0]?.userId === "user-1" && events.rows[0]?.email === "a@b.c"
+    }, "the event with the person's email")
+  })
+
   await step("Stripe starts disconnected and its webhook refuses unsigned calls", async () => {
     const status = await (await api("/api/stripe")).json()
     if (status.connected !== false) throw new Error("Stripe is connected on a fresh server")

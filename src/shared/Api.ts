@@ -82,6 +82,8 @@ export const EventRow = Schema.Struct({
   visitor: Schema.String,
   sessionId: Schema.String,
   userId: Schema.NullOr(Schema.String),
+  // the person's `email` trait, when they have one
+  email: Schema.NullOr(Schema.String),
   country: Schema.NullOr(Schema.String),
   browser: Schema.NullOr(Schema.String),
   os: Schema.NullOr(Schema.String),
