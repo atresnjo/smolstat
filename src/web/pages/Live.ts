@@ -147,7 +147,7 @@ const LiveView = (h: H, snapshot: LiveSnapshot, connected: boolean, model: typeo
       Panel(h, { icon: "compass", title: "Countries", aside: "Visitors", bodyClass: "p-2.5" }).children(CountryList(h, snapshot)),
       Panel(h, {
         icon: "users",
-        title: "On the site",
+        title: "Right now",
         aside: snapshot.people.length < snapshot.visitors ? `Latest ${snapshot.people.length}` : "Last 5 minutes",
         bodyClass: "max-h-[540px] overflow-y-auto p-0"
       }).children(VisitorList(h, snapshot, domain))

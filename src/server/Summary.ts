@@ -5,8 +5,8 @@ import { Live } from "./Live.ts"
 import { Payments } from "./Payments.ts"
 import { Sites } from "./Sites.ts"
 
-// Every site's totals, series, revenue and live visitors, for the all-sites
-// view and the MCP tool. A site deleted midway is left out.
+// Every site's totals, series, top events, revenue and live visitors, for the
+// all-sites view and the MCP tool. A site deleted midway is left out.
 export const siteSummaries = Effect.fn("siteSummaries")(function* (range: Range) {
   const sites = yield* Sites
   const analytics = yield* Analytics
@@ -17,14 +17,16 @@ export const siteSummaries = Effect.fn("siteSummaries")(function* (range: Range)
   const summaries = yield* Effect.forEach(yield* sites.list, (site) =>
     Effect.all([
       analytics.headline(site.id, range),
+      analytics.breakdown(site.id, range, "events", 5),
       payments.between(site.id, since, until),
       payments.between(site.id, previous.since, previous.until)
     ]).pipe(
-      Effect.map(([headline, revenue, previousRevenue]): SiteSummary => ({
+      Effect.map(([headline, topEvents, revenue, previousRevenue]): SiteSummary => ({
         id: site.id,
         domain: site.domain,
         live: live.count(site.id, now),
         ...headline,
+        topEvents,
         revenue,
         previousRevenue
       })),

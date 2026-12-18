@@ -80,7 +80,7 @@ export class CreateSite extends Command.Service<CreateSite>()("smolstat/CreateSi
             onSuccess: (site) => AppMessage.SucceededCreateSite({ site }),
             onFailure: (error) =>
               AppMessage.FailedCreateSite({
-                reason: error._tag === "SiteExists" ? `A site with the id "${site.id}" already exists` : "The site couldn't be saved"
+                reason: error._tag === "SiteExists" ? `A product with the id "${site.id}" already exists` : "The product couldn't be saved"
               })
           })
         )
@@ -102,7 +102,7 @@ export class UpdateSite extends Command.Service<UpdateSite>()("smolstat/UpdateSi
             onSuccess: (site) => AppMessage.SucceededUpdateSite({ site }),
             onFailure: (error) =>
               AppMessage.FailedUpdateSite({
-                reason: error._tag === "SiteNotFound" ? "This site doesn't exist anymore" : "The site couldn't be saved"
+                reason: error._tag === "SiteNotFound" ? "This product doesn't exist anymore" : "The product couldn't be saved"
               })
           })
         )
@@ -125,7 +125,7 @@ export class DeleteSite extends Command.Service<DeleteSite>()("smolstat/DeleteSi
             onFailure: (error) =>
               error._tag === "SiteNotFound"
                 ? AppMessage.SucceededDeleteSite({ id })
-                : AppMessage.FailedDeleteSite({ reason: "The site couldn't be deleted" })
+                : AppMessage.FailedDeleteSite({ reason: "The product couldn't be deleted" })
           })
         )
     })
@@ -185,7 +185,7 @@ type H = Html.H<AppMessage>
 type Button = ReturnType<H["button"]["attr"]>
 
 const tabs: ReadonlyArray<readonly [View, string, string]> = [
-  ["Sites", "All sites", "grid"],
+  ["Sites", "All products", "grid"],
   ["Overview", "Overview", "chart"],
   ["Live", "Live", "globe"],
   ["Events", "Events", "list"],
@@ -214,7 +214,7 @@ const open = (view: View, search: { readonly site?: string | undefined; readonly
 
 const subtitle = (view: View, domain: string, range: Range) =>
   view === "Sites"
-    ? `Every site and what it makes ${rangeInfo(range).over}`
+    ? `Every product and what it makes ${rangeInfo(range).over}`
     : view === "Overview"
     ? `Visitors and events for ${domain} ${rangeInfo(range).over}`
     : view === "Live"
@@ -410,7 +410,7 @@ const SetupBody = (h: H, model: Model, siteId: string, token: string) => {
 
 // The add-site form. `cancel` is there when the form sits in the dialog.
 const SiteForm = (h: H, model: Model, saving: boolean, cancel: boolean) =>
-  h.form.class("grid gap-3").attr("aria-label", "Add a site").on("submit", AppMessage.SubmittedSiteForm()).children(
+  h.form.class("grid gap-3").attr("aria-label", "Add a product").on("submit", AppMessage.SubmittedSiteForm()).children(
     TextField(h, {
       label: "Id",
       name: "id",
@@ -427,7 +427,7 @@ const SiteForm = (h: H, model: Model, saving: boolean, cancel: boolean) =>
     }),
     model.formError !== null && h.p.class("text-sm text-bad").attr("role", "alert").children(model.formError),
     h.div.class("flex gap-2").children(
-      h.button.attr("type", "submit").class(cls.primary).disabled(saving).children(saving ? "Adding…" : "Add site"),
+      h.button.attr("type", "submit").class(cls.primary).disabled(saving).children(saving ? "Adding…" : "Add product"),
       cancel &&
         h.button
           .attr("type", "button")
@@ -441,7 +441,7 @@ const SiteForm = (h: H, model: Model, saving: boolean, cancel: boolean) =>
 const SiteSettingsBody = (h: H, model: Model, site: Site, saving: boolean, deleting: boolean) => {
   const canDelete = model.deleteConfirm.trim() === site.id && !deleting
   return [
-    h.form.class("grid gap-3").attr("aria-label", "Edit the site").on("submit", AppMessage.SubmittedEditForm({ id: site.id })).children(
+    h.form.class("grid gap-3").attr("aria-label", "Edit the product").on("submit", AppMessage.SubmittedEditForm({ id: site.id })).children(
       TextField(h, { label: "Id", name: "id", value: site.id, readOnly: true }),
       h.p.class("-mt-1 text-[13px] text-ink-3").children("The id is in your script tag, so it can't change."),
       TextField(h, {
@@ -461,7 +461,7 @@ const SiteSettingsBody = (h: H, model: Model, site: Site, saving: boolean, delet
       )
     ),
     h.div.class("mt-2 grid gap-3 border-t border-line pt-4").children(
-      h.h3.class("text-[15px] font-medium text-bad").children("Delete site"),
+      h.h3.class("text-[15px] font-medium text-bad").children("Delete product"),
       h.p.class("text-[14px] text-ink-2").children(
         "This removes ",
         h.span.class("font-medium text-ink").children(site.domain),
@@ -474,7 +474,7 @@ const SiteSettingsBody = (h: H, model: Model, site: Site, saving: boolean, delet
         onUpdate: ({ value }) => AppMessage.UpdatedDeleteConfirm({ value })
       })
         .class(cls.input)
-        .attrs({ name: "confirm", autocomplete: "off", spellcheck: "false", placeholder: site.id, "aria-label": "Site id to confirm" }),
+        .attrs({ name: "confirm", autocomplete: "off", spellcheck: "false", placeholder: site.id, "aria-label": "Product id to confirm" }),
       model.deleteError !== null && h.p.class("text-sm text-bad").attr("role", "alert").children(model.deleteError),
       h.div.children(
         h.button
@@ -482,7 +482,7 @@ const SiteSettingsBody = (h: H, model: Model, site: Site, saving: boolean, delet
           .class(cls.danger)
           .disabled(!canDelete)
           .on("click", AppMessage.ClickedDeleteSite({ id: site.id }))
-          .children(Icon(h, "trash"), deleting ? "Deleting…" : "Delete site")
+          .children(Icon(h, "trash"), deleting ? "Deleting…" : "Delete product")
       )
     )
   ]
@@ -518,7 +518,7 @@ const TopBar = (
       Dropdown(h, {
         key: "site",
         props: {
-          label: "Site",
+          label: "Product",
           value: selected.id,
           items: sites.map((site) => ({ value: site.id, label: site.domain })),
           variant: "field"
@@ -534,13 +534,13 @@ const TopBar = (
       TopBarDialog(
         h,
         model,
-        { name: "settings", icon: "settings", label: "Site settings", title: "Site settings", width: "w-[min(calc(100vw-2rem),440px)]" },
+        { name: "settings", icon: "settings", label: "Product settings", title: "Product settings", width: "w-[min(calc(100vw-2rem),440px)]" },
         () => SiteSettingsBody(h, model, selected, busy.updating, busy.deleting)
       ),
       TopBarDialog(
         h,
         model,
-        { name: "addSite", icon: "plus", label: "Add site", title: "Add a site", width: "w-[min(calc(100vw-2rem),440px)]" },
+        { name: "addSite", icon: "plus", label: "Add product", title: "Add a product", width: "w-[min(calc(100vw-2rem),440px)]" },
         () => [SiteForm(h, model, busy.saving, true)]
       )
     ),
@@ -571,7 +571,7 @@ const FirstSite = (h: H, model: Model, saving: boolean) =>
   h.section.class("grid max-w-md grid-rows-[auto_1fr] rounded-2xl border border-line bg-frame px-[5px] pb-[5px]").children(
     h.header.class("flex min-h-11 items-center gap-2.5 px-3 py-2 text-ink-3").children(
       Icon(h, "plus"),
-      h.h2.class("text-[15px] font-normal text-ink-2").children("Add your first site")
+      h.h2.class("text-[15px] font-normal text-ink-2").children("Add your first product")
     ),
     h.div.class("rounded-xl border border-line bg-surface p-5 shadow-card").children(SiteForm(h, model, saving, false))
   )
@@ -655,7 +655,7 @@ export const AppNoDeps = AppDef.make({
         !isSiteId($.model.draftId)
           ? $.evolve({ formError: "Use lowercase letters, digits and dashes for the id" })
           : $.model.draftDomain.trim() === ""
-          ? $.evolve({ formError: "Enter the domain the site runs on" })
+          ? $.evolve({ formError: "Enter the product's domain" })
           : $.evolve({ formError: null }).run(CreateSite.make({ site: { id: $.model.draftId, domain: $.model.draftDomain } })),
       SucceededCreateSite: ({ site }) =>
         $.evolve({ dialog: null, draftId: "", draftDomain: "", ...closedForms }).run(
@@ -668,7 +668,7 @@ export const AppNoDeps = AppDef.make({
         $.model.editDomain === null
           ? $.evolve({ dialog: null, ...closedForms })
           : $.model.editDomain.trim() === ""
-          ? $.evolve({ editError: "Enter the domain the site runs on" })
+          ? $.evolve({ editError: "Enter the product's domain" })
           : $.evolve({ editError: null }).run(UpdateSite.make({ id, domain: $.model.editDomain })),
       SucceededUpdateSite: () => $.evolve({ dialog: null, ...closedForms }),
       FailedUpdateSite: ({ reason }) => $.evolve({ editError: reason }),
