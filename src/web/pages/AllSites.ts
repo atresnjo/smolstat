@@ -1,6 +1,7 @@
-// Every site at once: a card per site with its visitors, trend, revenue and
-// who is on it now, and the server's Stripe accounts and RevenueCat connection,
-// which feed every site's revenue and decide which site each payment belongs to.
+// Every product (site or app) at once: a card per product with its visitors,
+// trend, top events, revenue and who is on it now, and the server's Stripe
+// accounts and RevenueCat connection, which feed every product's revenue and
+// decide which product each payment belongs to.
 import { Command, Component, UiSchema, type View as UiView } from "@effect/ui"
 import { Html } from "@effect/ui/html"
 import { Dialog, Input } from "@effect/ui-kit"
@@ -62,7 +63,7 @@ export const AllSitesMessage = UiSchema.TaggedEnum({
 })
 type AllSitesMessage = typeof AllSitesMessage.Type
 
-// Asks the app to open a site's overview.
+// Asks the app to open a product's overview.
 export const AllSitesEvents = UiSchema.TaggedEnum({
   RequestedSite: { id: Schema.String }
 })
@@ -256,7 +257,7 @@ type Model = typeof AllSitesDef.model.Type
 const auto = ":auto"
 const unrouted = ":none"
 
-// Totals across sites. Revenue adds up per currency.
+// Totals across products. Revenue adds up per currency.
 const sumMoney = (lists: ReadonlyArray<ReadonlyArray<Money>>): Array<Money> => {
   const byCurrency = new Map<string, { amount: number; seen: number }>()
   for (const list of lists) {
@@ -297,6 +298,33 @@ const Sparkline = (h: H, summary: SiteSummary) => {
   )
 }
 
+// The custom events sent most, each with how often, under the card's stats.
+const TopEvents = (h: H, summary: SiteSummary) => {
+  const rows = [...summary.topEvents].sort((a, b) => b.count - a.count)
+  const max = Math.max(1, ...rows.map((row) => row.count))
+  return h.div.class("grid content-start gap-1.5 border-t border-line pt-3").children(
+    h.div.class("flex items-baseline justify-between gap-3 text-[12.5px] text-ink-3").children(
+      h.span.children("Events"),
+      summary.totals.events > 0 && h.span.class("tabular-nums").children(`${formatCount(summary.totals.events)} total`)
+    ),
+    rows.length === 0
+      ? h.p.class("py-1 text-[13.5px] text-ink-3").children("No events yet")
+      : h.ol.class("-mx-1.5 grid gap-[3px] text-[13.5px]").children(
+        ...rows.map((row) =>
+          h.li
+            .key(row.name)
+            .class("relative flex justify-between gap-3 overflow-hidden rounded-[6px] px-1.5 py-[3px]")
+            .attr("title", `${row.count.toLocaleString("en")} times by ${row.visitors.toLocaleString("en")} visitors`)
+            .children(
+              h.span.class("absolute inset-y-0 left-0 rounded-[6px] bg-mark-soft").style({ width: `${(row.count / max) * 100}%` }),
+              h.span.class("relative min-w-0 truncate").children(row.name),
+              h.span.class("relative font-medium tabular-nums").children(formatCount(row.count))
+            )
+        )
+      )
+  )
+}
+
 const SiteCard = (h: H, summary: SiteSummary) => {
   const { totals, previous } = summary
   const main = summary.revenue[0] ?? summary.previousRevenue[0]
@@ -318,7 +346,8 @@ const SiteCard = (h: H, summary: SiteSummary) => {
         h.span.class("truncate text-[15px] font-medium text-ink").children(summary.domain),
         h.span.class("ml-auto flex-none").children(LiveDot(h, summary.live))
       ),
-      h.div.class("grid gap-3 rounded-xl border border-line bg-surface p-4 shadow-card").children(
+      // The events list takes the spare height, so the rows above line up across cards.
+      h.div.class("grid grid-rows-[auto_auto_auto_1fr] gap-3 rounded-xl border border-line bg-surface p-4 shadow-card").children(
         h.div.class("flex items-end justify-between gap-3").children(
           h.div.class("grid gap-0.5").children(
             h.div.class("flex items-center gap-2").children(
@@ -337,7 +366,8 @@ const SiteCard = (h: H, summary: SiteSummary) => {
             main === undefined ? "–" : formatMoney(amountIn(summary.revenue, main.currency), main.currency, true),
             main === undefined ? undefined : ChangePill(h, amountIn(summary.revenue, main.currency), amountIn(summary.previousRevenue, main.currency))
           )
-        )
+        ),
+        TopEvents(h, summary)
       )
     )
 }
@@ -357,7 +387,7 @@ const Totals = (h: H, summaries: ReadonlyArray<SiteSummary>, range: Range) => {
     )
   return Panel(h, {
     icon: "grid",
-    title: `${summaries.length} ${summaries.length === 1 ? "site" : "sites"}`,
+    title: `${summaries.length} ${summaries.length === 1 ? "product" : "products"}`,
     aside: capitalize(rangeInfo(range).over),
     bodyClass: "grid gap-4 px-5 py-4 sm:grid-cols-4 sm:gap-0"
   }).children(
@@ -432,7 +462,7 @@ const ConnectSteps = (h: H, model: Model, connecting: boolean) => {
         ...[
           "Adds a webhook, so new payments show up in seconds (when Stripe can reach this server over https)",
           "Imports the last 90 days of charges, then checks for new ones every 15 minutes",
-          "Sends each charge to a site by its site metadata, its product, or the checkout's domain",
+          "Sends each charge to a product by its site metadata, its Stripe product, or the checkout's domain",
           "Links each payment to a person: userId metadata or client_reference_id, else their email"
         ].map((text) =>
           h.li.key(text).class("flex gap-2.5").children(h.span.class("flex pt-0.5 text-good").children(Icon(h, "check", "size-3.5")), text)
@@ -494,7 +524,7 @@ const NotConnected = (h: H, model: Model, show: { readonly stripe: boolean; read
     h.div.class("grid min-w-0 flex-1 gap-1").children(
       h.p.class("font-medium").children("See what each app makes, and who pays"),
       h.p.class("text-[14px] text-ink-2").children(
-        "One read-only key per Stripe account, and RevenueCat's webhook for in-app purchases, cover every site. Other providers can post to ",
+        "One read-only key per Stripe account, and RevenueCat's webhook for in-app purchases, cover every product. Other providers can post to ",
         h.code.class("font-mono text-[13px]").children("/api/payments/:site"),
         " or call ",
         h.code.class("font-mono text-[13px]").children("smolstat.payment()"),
@@ -551,7 +581,7 @@ const RoutesTable = (h: H, options: RoutesOptions, summaries: ReadonlyArray<Site
       h.thead.children(
         h.tr.children(
           h.th.class(th).children(options.from),
-          h.th.class(th, "w-[16rem]").children("Go to site"),
+          h.th.class(th, "w-[16rem]").children("Go to product"),
           h.th.class(th, "w-[10rem] text-right").children("Last 30 days")
         )
       ),
@@ -566,7 +596,7 @@ const RoutesTable = (h: H, options: RoutesOptions, summaries: ReadonlyArray<Site
               Dropdown(h, {
                 key: `${options.id}:route:${row.key}`,
                 props: {
-                  label: `Site for ${row.name}`,
+                  label: `Product for ${row.name}`,
                   value: row.site ?? auto,
                   items: [{ value: auto, label: options.autoLabel }, ...sites],
                   variant: "field"
@@ -585,7 +615,7 @@ const RoutesTable = (h: H, options: RoutesOptions, summaries: ReadonlyArray<Site
             h.div.class("font-medium").children("Everything else"),
             h.div.class("text-[12.5px]", options.unrouted.payments > 0 ? "text-bad" : "text-ink-3").children(
               options.unrouted.payments > 0
-                ? `${count(options.unrouted.payments)} not on any site yet`
+                ? `${count(options.unrouted.payments)} not on any product yet`
                 : `${capitalize(options.noun[1])} nothing above sends anywhere`
             )
           ),
@@ -593,7 +623,7 @@ const RoutesTable = (h: H, options: RoutesOptions, summaries: ReadonlyArray<Site
             Dropdown(h, {
               key: `${options.id}:route:fallback`,
               props: {
-                label: "Site for everything else",
+                label: "Product for everything else",
                 value: options.fallback ?? unrouted,
                 items: [{ value: unrouted, label: "Keep unrouted" }, ...sites],
                 variant: "field"
@@ -689,7 +719,7 @@ const Connected = (h: H, model: Model, stripe: StripeStatus, summaries: Readonly
         ? h.div.class("grid gap-1 px-4 py-6 text-center").children(
           h.p.class("font-medium").children(syncing ? "Importing your charges…" : "No charges in the last 90 days"),
           h.p.class("text-[14px] text-ink-2").children(
-            "Charges go to the site named by their site metadata, or the site whose domain the checkout ran on. Products show here to route by hand."
+            "Charges go to the product named by their site metadata, or the one whose domain the checkout ran on. Stripe products show here to route by hand."
           )
         )
         : RoutesTable(h, stripeRoutes(stripe), summaries)
@@ -870,7 +900,7 @@ const RevenueCatConnected = (h: H, model: Model, revenueCat: RevenueCatStatus, s
         ? h.div.class("grid gap-1 px-4 py-6 text-center").children(
           h.p.class("font-medium").children("No purchases yet"),
           h.p.class("text-[14px] text-ink-2").children(
-            "Each app shows here with its first event, to send to a site. Or set the subscriber attribute smolstat_site to the site's id in the app."
+            "Each app shows here with its first event, to send to a product. Or set the subscriber attribute smolstat_site to the product's id in the app."
           )
         )
         : RoutesTable(h, revenueCatRoutes(revenueCat), summaries)
@@ -958,14 +988,14 @@ export const AllSitesNoDeps = AllSitesDef.make({
       addingRevenueCatKey: h.isRunning(AddRevenueCatKey)
     }
     return AsyncResult.match(h.queries.summary, {
-      onInitial: () => h.p.class("text-ink-2").children("Loading sites…"),
-      onFailure: () => h.p.class("text-bad").children("Couldn't load the sites."),
+      onInitial: () => h.p.class("text-ink-2").children("Loading products…"),
+      onFailure: () => h.p.class("text-bad").children("Couldn't load the products."),
       onSuccess: ({ value }) => {
         const sorted = [...value].sort((a, b) => b.totals.visitors - a.totals.visitors || a.domain.localeCompare(b.domain))
         return h.div.class("grid gap-[22px]").children(
           Totals(h, sorted, h.props.route.search.range),
           sorted.length === 0
-            ? EmptyNote(h, "No sites yet")
+            ? EmptyNote(h, "No products yet")
             : h.div.class("grid gap-4 sm:grid-cols-2 lg:grid-cols-3").children(...sorted.map((summary) => SiteCard(h, summary))),
           ...providers(
             h,

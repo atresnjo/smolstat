@@ -413,7 +413,7 @@ export const OverviewNoDeps = OverviewDef.make({
   view: (h) =>
     AsyncResult.match(h.queries.stats, {
       onInitial: () => h.p.class("text-ink-2").children("Loading stats…"),
-      onFailure: () => h.p.class("text-bad").children("Couldn't load stats for this site."),
+      onFailure: () => h.p.class("text-bad").children("Couldn't load stats for this product."),
       onSuccess: ({ value }) => StatsView(h, value, AsyncResult.value(h.queries.revenue), h.props)
     })
 })

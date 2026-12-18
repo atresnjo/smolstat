@@ -229,7 +229,7 @@ export const Revenue = Schema.Struct({
 })
 export interface Revenue extends Schema.Schema.Type<typeof Revenue> {}
 
-// One site's numbers for the all-sites view.
+// One site's numbers for the all-products view.
 export const SiteSummary = Schema.Struct({
   id: Schema.String,
   domain: Schema.String,
@@ -238,6 +238,8 @@ export const SiteSummary = Schema.Struct({
   totals: Totals,
   previous: Totals,
   series: Schema.Array(Point),
+  // the most-sent custom events, by visitors
+  topEvents: Schema.Array(Row),
   revenue: Schema.Array(Money),
   previousRevenue: Schema.Array(Money)
 })
