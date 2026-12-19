@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { authorized, type Event, interpret } from "./RevenueCat.ts"
+import { authorized, type Event, interpret, withProjects } from "./RevenueCat.ts"
 
 const now = 1_800_000_000_000
 
@@ -69,5 +69,22 @@ describe("interpret", () => {
     expect(interpret({ ...purchase, type: "CANCELLATION", cancel_reason: "CUSTOMER_SUPPORT", price: null }, now, false))
       .toEqual({ _tag: "Refund", id: "2000000123", amount: null })
     expect(interpret({ ...purchase, type: "REFUND_REVERSED" }, now, false)).toEqual({ _tag: "Unrefund", id: "2000000123" })
+  })
+})
+
+describe("withProjects", () => {
+  const projects = [{ id: "proj_a", site: "vibescan" }, { id: "proj_b", site: null }]
+  const appProjects = new Map([["app_ios", "proj_a"], ["app_android", "proj_a"], ["app_web", "proj_b"]])
+
+  test("an app follows its project's site unless it was routed by hand", () => {
+    const routing = withProjects({ products: new Map([["app_android", "other"]]), fallback: "fallback" }, appProjects, projects)
+    expect(routing.products.get("app_ios")).toBe("vibescan")
+    expect(routing.products.get("app_android")).toBe("other")
+    expect(routing.products.has("app_web")).toBe(false)
+    expect(routing.fallback).toBe("fallback")
+  })
+
+  test("an app of a removed project goes back to the routes", () => {
+    expect(withProjects({ products: new Map(), fallback: null }, appProjects, []).products.size).toBe(0)
   })
 })

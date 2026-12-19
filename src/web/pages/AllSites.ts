@@ -55,6 +55,8 @@ export const AllSitesMessage = UiSchema.TaggedEnum({
   SucceededRevenueCatKey: {},
   FailedRevenueCatKey: { reason: Schema.String },
   ClickedRemoveProject: { project: Schema.String },
+  PickedProjectSite: { project: Schema.String, site: Schema.NullOr(Schema.String) },
+  ToggledWebhook: {},
   ClickedCopy: { id: Schema.String, text: Schema.String },
   Copied: { id: Schema.String },
   ForgotCopied: { id: Schema.String },
@@ -211,6 +213,20 @@ export class RemoveRevenueCatProject extends Command.Service<RemoveRevenueCatPro
   ).pipe(Layer.provide(ApiClient.layer))
 }
 
+export class SaveProjectSite extends Command.Service<SaveProjectSite>()("smolstat/SaveProjectSite", {
+  args: { project: Schema.String, site: Schema.NullOr(Schema.String) },
+  success: AllSitesMessage,
+  invalidates: () => [RevenueCatTag, RevenueTag]
+}) {
+  static readonly layer = this.toLayer(
+    Effect.gen(function* () {
+      const client = yield* ApiClient
+      return ({ project, site }) =>
+        client.revenuecat.projectSite({ payload: { project, site } }).pipe(Effect.ignore, Effect.as(AllSitesMessage.Finished()))
+    })
+  ).pipe(Layer.provide(ApiClient.layer))
+}
+
 // Copies a setup value. A browser that refuses leaves the button as it was.
 const CopyText = Command.make("CopyText", { args: { id: Schema.String, text: Schema.String } }, ({ id, text }) =>
   Effect.tryPromise(() => navigator.clipboard.writeText(text)).pipe(
@@ -238,6 +254,8 @@ const AllSitesDef = Html.component({
     revenueCatKeyError: Schema.NullOr(Schema.String),
     // The project whose Remove was clicked once: it takes a second click.
     confirmRemoveProject: Schema.NullOr(Schema.String),
+    // The RevenueCat webhook values, shown again after the first event hid them.
+    webhookOpen: Schema.Boolean,
     // The value just copied, for its button's "Copied".
     copied: Schema.NullOr(Schema.String)
   }),
@@ -788,30 +806,69 @@ const MetricTile = (h: H, metric: RevenueCatMetric, currency: string) =>
     )
   )
 
-const ProjectTotals = (h: H, model: Model, project: RevenueCatProject) => {
-  const confirming = model.confirmRemoveProject === project.id
-  return h.div.key(project.id).class("grid gap-2.5 border-b border-line px-4 py-3.5").children(
-    h.div.class("flex flex-wrap items-center gap-x-3 gap-y-1").children(
-      h.span.class("truncate font-medium").children(project.name),
-      h.span.class("text-[13px] text-ink-3").children(
-        project.updatedAt !== null
-          ? h.span.attr("title", fullTime(project.updatedAt)).children(`Updated ${timeAgo(project.updatedAt)}`)
-          : project.error === null
-          ? "Reading…"
-          : null
-      ),
-      h.button
-        .attr("type", "button")
-        .attr("aria-label", confirming ? `Click again to remove ${project.name}'s key` : `Remove ${project.name}'s key`)
-        .class(confirming ? cls.danger : cls.button, "ml-auto h-8 text-[13.5px]")
-        .on("click", AllSitesMessage.ClickedRemoveProject({ project: project.id }))
-        .children(confirming ? "Click again to remove" : "Remove key")
+const webhookNote = "Purchases count in USD, before the store's cut."
+
+// A project's webhook values: its own URL, so its purchases are known to be its.
+const ProjectWebhook = (h: H, model: Model, project: RevenueCatProject, authorization: string) =>
+  h.div.class("grid gap-2.5").children(
+    h.p.class("text-[14px] text-ink-2").children(
+      `In RevenueCat, open ${project.name} → Integrations → Webhooks, add a configuration with these two values, and send a test event. ${webhookNote}`
     ),
-    project.metrics.length > 0 &&
-      h.div.class("grid grid-cols-2 gap-2 sm:grid-cols-4").children(
-        // MRR and revenue first, the counts after, each in RevenueCat's order
-        ...[...project.metrics].sort((a, b) => Number(b.money) - Number(a.money)).map((metric) => MetricTile(h, metric, project.currency))
+    h.div.class("grid gap-3 sm:grid-cols-2").children(
+      CopyField(h, model, `revenuecat:url:${project.id}`, "Webhook URL", project.url),
+      CopyField(h, model, `revenuecat:authorization:${project.id}`, "Authorization header", authorization)
+    )
+  )
+
+// A project: the product its purchases go to, its webhook until it is set up,
+// and its current totals.
+const ProjectTotals = (h: H, model: Model, project: RevenueCatProject, authorization: string, summaries: ReadonlyArray<SiteSummary>) => {
+  const confirming = model.confirmRemoveProject === project.id
+  const waiting = project.seenAt === null
+  return h.div.key(project.id).class("grid gap-3 border-b border-line px-4 py-3.5 last:border-b-0").children(
+    h.div.class("flex flex-wrap items-center gap-x-3 gap-y-2").children(
+      h.div.class("grid min-w-0 gap-0.5").children(
+        h.span.class("truncate font-medium").children(project.name),
+        h.span.class("inline-flex items-center gap-1.5 text-[13px]", waiting ? "text-ink-3" : "text-good").children(
+          h.span.class("size-1.5 rounded-full", waiting ? "bg-ink-3" : "bg-good"),
+          waiting
+            ? "Webhook not set up yet"
+            : h.span.attr("title", fullTime(project.seenAt!)).children(`Webhook connected · last event ${timeAgo(project.seenAt!)}`)
+        )
       ),
+      h.div.class("ml-auto flex items-center gap-2").children(
+        h.span.class("text-[13.5px] text-ink-3").children("Purchases go to"),
+        h.div.class("w-56").children(
+          Dropdown(h, {
+            key: `revenuecat:project:${project.id}`,
+            props: {
+              label: `Product for ${project.name}`,
+              value: project.site ?? auto,
+              items: [{ value: auto, label: "Pick a product" }, ...siteItems(summaries)],
+              variant: "field"
+            },
+            onEmit: { Picked: ({ value }) => AllSitesMessage.PickedProjectSite({ project: project.id, site: value === auto ? null : value }) }
+          })
+        ),
+        h.button
+          .attr("type", "button")
+          .attr("aria-label", confirming ? `Click again to remove ${project.name}'s key` : `Remove ${project.name}'s key`)
+          .class(confirming ? cls.danger : cls.button, "h-9 text-[13.5px]")
+          .on("click", AllSitesMessage.ClickedRemoveProject({ project: project.id }))
+          .children(confirming ? "Click again to remove" : "Remove key")
+      )
+    ),
+    (waiting || model.webhookOpen) && ProjectWebhook(h, model, project, authorization),
+    project.metrics.length > 0 &&
+      h.div.class("grid gap-1.5").children(
+        h.div.class("grid grid-cols-2 gap-2 sm:grid-cols-4").children(
+          // MRR and revenue first, the counts after, each in RevenueCat's order
+          ...[...project.metrics].sort((a, b) => Number(b.money) - Number(a.money)).map((metric) => MetricTile(h, metric, project.currency))
+        ),
+        project.updatedAt !== null &&
+          h.p.class("text-[12.5px] text-ink-3").attr("title", fullTime(project.updatedAt)).children(`From RevenueCat, updated ${timeAgo(project.updatedAt)}`)
+      ),
+    project.metrics.length === 0 && project.error === null && h.p.class("text-[13px] text-ink-3").children("Reading the totals…"),
     project.error !== null &&
       h.p.class("flex items-start gap-2 text-[13px] text-bad").children(h.span.class("flex pt-0.5").children(Icon(h, "info", "size-3.5")), project.error)
   )
@@ -843,21 +900,29 @@ const RevenueCatKeyForm = (h: H, model: Model, adding: boolean) =>
 
 // A project's current MRR, revenue and subscribers, from RevenueCat's API:
 // totals across its apps, including what came before the webhook.
-const RevenueCatTotals = (h: H, model: Model, revenueCat: RevenueCatStatus, adding: boolean) =>
+const RevenueCatTotals = (h: H, model: Model, revenueCat: RevenueCatStatus, summaries: ReadonlyArray<SiteSummary>, adding: boolean) =>
   revenueCat.projects.length === 0 && !model.revenueCatKeyOpen
     ? h.div.class("flex flex-wrap items-center gap-3 border-b border-line px-4 py-3.5").children(
       h.p.class("min-w-0 flex-1 text-[14px] text-ink-2").children(
-        "The webhook counts purchases from now on. Add an API key to see each project's current MRR, revenue and subscribers too."
+        "Add a project's API key to send all its purchases to a product, and to see its current MRR, revenue and subscribers."
       ),
       h.button.attr("type", "button").class(cls.button, "h-9 text-[14px]").on("click", AllSitesMessage.ToggledRevenueCatKey()).children("Add API key")
     )
     : h.div.class("contents").children(
-      ...revenueCat.projects.map((project) => ProjectTotals(h, model, project)),
+      ...revenueCat.projects.map((project) => ProjectTotals(h, model, project, revenueCat.authorization ?? "", summaries)),
       model.revenueCatKeyOpen && RevenueCatKeyForm(h, model, adding)
     )
 
 const RevenueCatConnected = (h: H, model: Model, revenueCat: RevenueCatStatus, summaries: ReadonlyArray<SiteSummary>, adding: boolean) => {
   const last = revenueCat.lastEvent
+  const hasProjects = revenueCat.projects.length > 0
+  // The shared URL is for projects without an API key: shown until its first
+  // event, or, once projects have their own URLs, only on request.
+  const sharedOpen = model.webhookOpen || (!hasProjects && last === null)
+  const canToggle = last !== null || hasProjects
+  // Apps whose purchases follow their project's product need no row.
+  const following = new Set(revenueCat.projects.filter((project) => project.site !== null).map((project) => project.id))
+  const routes = revenueCat.routes.filter((route) => route.site !== null || route.project === null || !following.has(route.project))
   return h.section.class("grid min-w-0 grid-rows-[auto_1fr] rounded-2xl border border-line bg-frame px-[5px] pb-[5px]").children(
     h.header.class("flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-ink-3").children(
       RevenueCatMark(h),
@@ -871,7 +936,14 @@ const RevenueCatConnected = (h: H, model: Model, revenueCat: RevenueCatStatus, s
       last !== null &&
         h.span.class("min-w-0 truncate text-[13px]").attr("title", fullTime(last.at)).children(`${last.type} ${timeAgo(last.at)} · ${last.outcome}`),
       h.div.class("ml-auto flex items-center gap-2").children(
-        revenueCat.projects.length > 0 &&
+        canToggle &&
+          h.button
+            .attr("type", "button")
+            .attr("aria-expanded", model.webhookOpen ? "true" : "false")
+            .class(cls.button, "h-8 text-[13.5px]")
+            .on("click", AllSitesMessage.ToggledWebhook())
+            .children(model.webhookOpen ? "Hide webhook" : "Webhook"),
+        hasProjects &&
           !model.revenueCatKeyOpen &&
           h.button
             .attr("type", "button")
@@ -886,24 +958,28 @@ const RevenueCatConnected = (h: H, model: Model, revenueCat: RevenueCatStatus, s
       )
     ),
     h.div.class("grid min-w-0 rounded-xl border border-line bg-surface shadow-card").children(
-      RevenueCatTotals(h, model, revenueCat, adding),
-      h.div.class("grid gap-3 border-b border-line px-4 py-3.5").children(
-        h.p.class("text-[14px] text-ink-2").children(
-          "In each RevenueCat project, open Integrations → Webhooks, add a configuration with these two values, and send a test event. Purchases count in USD, before the store's cut."
-        ),
-        h.div.class("grid gap-3 sm:grid-cols-2").children(
-          CopyField(h, model, "revenuecat:url", "Webhook URL", revenueCat.url),
-          CopyField(h, model, "revenuecat:authorization", "Authorization header", revenueCat.authorization ?? "")
-        )
-      ),
-      revenueCat.routes.length === 0 && revenueCat.unrouted.payments === 0
-        ? h.div.class("grid gap-1 px-4 py-6 text-center").children(
-          h.p.class("font-medium").children("No purchases yet"),
+      RevenueCatTotals(h, model, revenueCat, summaries, adding),
+      sharedOpen &&
+        h.div.class("grid gap-3 border-b border-line px-4 py-3.5").children(
           h.p.class("text-[14px] text-ink-2").children(
-            "Each app shows here with its first event, to send to a product. Or set the subscriber attribute smolstat_site to the product's id in the app."
+            hasProjects
+              ? `For a project without an API key, add a webhook with these two values instead. ${webhookNote}`
+              : `In each RevenueCat project, open Integrations → Webhooks, add a configuration with these two values, and send a test event. ${webhookNote}`
+          ),
+          h.div.class("grid gap-3 sm:grid-cols-2").children(
+            CopyField(h, model, "revenuecat:url", "Webhook URL", revenueCat.url),
+            CopyField(h, model, "revenuecat:authorization", "Authorization header", revenueCat.authorization ?? "")
           )
-        )
-        : RoutesTable(h, revenueCatRoutes(revenueCat), summaries)
+        ),
+      routes.length > 0 || revenueCat.unrouted.payments > 0
+        ? RoutesTable(h, revenueCatRoutes({ ...revenueCat, routes }), summaries)
+        : !hasProjects &&
+          h.div.class("grid gap-1 px-4 py-6 text-center").children(
+            h.p.class("font-medium").children("No purchases yet"),
+            h.p.class("text-[14px] text-ink-2").children(
+              "Each app shows here with its first event, to send to a product. Or set the subscriber attribute smolstat_site to the product's id in the app."
+            )
+          )
     )
   )
 }
@@ -936,6 +1012,7 @@ export const AllSitesNoDeps = AllSitesDef.make({
     revenueCatKey: "",
     revenueCatKeyError: null,
     confirmRemoveProject: null,
+    webhookOpen: false,
     copied: null
   }),
   update: ($, message) =>
@@ -975,6 +1052,8 @@ export const AllSitesNoDeps = AllSitesDef.make({
         $.model.confirmRemoveProject === project
           ? $.evolve({ confirmRemoveProject: null }).run(RemoveRevenueCatProject.make({ project }))
           : $.evolve({ confirmRemoveProject: project }),
+      PickedProjectSite: ({ project, site }) => $.run(SaveProjectSite.make({ project, site })),
+      ToggledWebhook: () => $.evolve({ webhookOpen: !$.model.webhookOpen }),
       ClickedCopy: ({ id, text }) => $.run(CopyText.make({ id, text })),
       Copied: ({ id }) => $.evolve({ copied: id }).run(ForgetCopied.make({ id })),
       ForgotCopied: ({ id }) => ($.model.copied === id ? $.evolve({ copied: null }) : $.evolve({})),
@@ -1025,7 +1104,8 @@ export const AllSites = AllSitesNoDeps.pipe(
       SaveRevenueCatRoutes.layer,
       DisconnectRevenueCat.layer,
       AddRevenueCatKey.layer,
-      RemoveRevenueCatProject.layer
+      RemoveRevenueCatProject.layer,
+      SaveProjectSite.layer
     )
   )
 )

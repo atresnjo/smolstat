@@ -300,6 +300,8 @@ export const RevenueCatRoute = Schema.Struct({
   store: Schema.NullOr(Schema.String),
   // null: the purchase's `smolstat_site` attribute decides
   site: Schema.NullOr(Schema.String),
+  // the project (with an API key) whose webhook it came through, if any
+  project: Schema.NullOr(Schema.String),
   // its purchases in the last 30 days
   payments: Schema.Number,
   revenue: Schema.Array(Money)
@@ -331,23 +333,30 @@ export const RevenueCatMetric = Schema.Struct({
 export interface RevenueCatMetric extends Schema.Schema.Type<typeof RevenueCatMetric> {}
 
 // A RevenueCat project read through its API key: its current totals across
-// all its apps, whatever the webhook has seen.
+// all its apps, whatever the webhook has seen, and the product its purchases go to.
 export const RevenueCatProject = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
+  // the product its purchases go to; null leaves them to the per-app routes
+  site: Schema.NullOr(Schema.String),
+  // its own webhook URL, which tells smolstat the purchase came from this project
+  url: Schema.String,
+  // when its webhook last called; null until RevenueCat sends a first event
+  seenAt: Schema.NullOr(Schema.Number),
   metrics: Schema.Array(RevenueCatMetric),
   currency: Schema.String,
-  // when RevenueCat last computed the metrics
+  // when the metrics were computed
   updatedAt: Schema.NullOr(Schema.Number),
   // why the last read failed; the metrics are the last good ones
   error: Schema.NullOr(Schema.String)
 })
 export interface RevenueCatProject extends Schema.Schema.Type<typeof RevenueCatProject> {}
 
-// The server's RevenueCat webhook. Every RevenueCat project posts to the same
-// URL with the same Authorization header. Each purchase goes to the site its
-// `smolstat_site` subscriber attribute names, else the site its app is routed
-// to, else the fallback site. With no fallback it waits, unrouted, for a route.
+// The server's RevenueCat webhook. Every RevenueCat project posts with the same
+// Authorization header; a project with an API key has its own URL. Each
+// purchase goes to the site its `smolstat_site` subscriber attribute names,
+// else the site its app is routed to, else its project's site, else the
+// fallback site. With no fallback it waits, unrouted, for a route.
 export const RevenueCatStatus = Schema.Struct({
   connected: Schema.Boolean,
   // where RevenueCat should post, and the Authorization header to send
@@ -631,6 +640,11 @@ export class RevenueCatGroup extends HttpApiGroup.make("revenuecat")
     // Forgets a project's key.
     HttpApiEndpoint.post("removeProject", "/revenuecat/projects/remove", {
       payload: Schema.Struct({ project: Schema.String }),
+      success: RevenueCatStatus
+    }),
+    // Sends a project's purchases to a product, or (null) leaves them to the per-app routes.
+    HttpApiEndpoint.put("projectSite", "/revenuecat/projects/site", {
+      payload: Schema.Struct({ project: Schema.String, site: Schema.NullOr(Schema.String) }),
       success: RevenueCatStatus
     })
   )
