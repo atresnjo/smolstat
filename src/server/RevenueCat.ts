@@ -18,7 +18,9 @@
 //
 // Each purchase is routed to a site, in this order: the site its subscriber's
 // `smolstat_site` (or `site`) attribute names, the site its app is routed to,
-// the fallback site. A purchase nothing routes is kept under no site until a
+// the site its project is sent to, the fallback site. A project added with an
+// API key gets its own webhook URL, `?project=<id>`, so each app that posts
+// there is known to belong to it. A purchase nothing routes is kept under no site until a
 // route takes it.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import { and, eq, inArray, like, sql } from "drizzle-orm"
@@ -43,7 +45,9 @@ const keys = {
   apps: "revenuecat_apps",
   lastEvent: "revenuecat_last_event",
   // projects with a v2 API key, for their current totals
-  projects: "revenuecat_projects"
+  projects: "revenuecat_projects",
+  // which project each app's events came through
+  appProjects: "revenuecat_app_projects"
 } as const
 
 // How long a project's overview is shown before it is read again. RevenueCat
@@ -165,11 +169,43 @@ const encodeApps = Schema.encodeSync(AppsJson)
 const LastEventJson = Schema.fromJsonString(RevenueCatEvent)
 const decodeLastEvent = Schema.decodeUnknownOption(LastEventJson)
 
-const StoredProject = Schema.Struct({ id: Schema.String, name: Schema.String, key: Schema.String })
+const StoredProject = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  key: Schema.String,
+  // the site its purchases go to
+  site: optional(Schema.String),
+  // when its webhook URL last got an event
+  seenAt: optional(Schema.Number)
+})
 type StoredProject = typeof StoredProject.Type
 const ProjectsJson = Schema.fromJsonString(Schema.Array(StoredProject))
 const decodeProjects = Schema.decodeUnknownOption(ProjectsJson)
 const encodeProjects = Schema.encodeSync(ProjectsJson)
+const AppProjectsJson = Schema.fromJsonString(Schema.Array(Schema.Tuple([Schema.String, Schema.String])))
+const decodeAppProjects = Schema.decodeUnknownOption(AppProjectsJson)
+const encodeAppProjects = Schema.encodeSync(AppProjectsJson)
+
+interface Routing {
+  // app id → site
+  readonly products: ReadonlyMap<string, string>
+  readonly fallback: string | null
+}
+
+// The routes an app gets from its project: an app routed by hand keeps its
+// route, any other app of a project sent to a site goes there.
+export const withProjects = (
+  routing: Routing,
+  appProjects: ReadonlyMap<string, string>,
+  projects: ReadonlyArray<{ readonly id: string; readonly site?: string | null | undefined }>
+): Routing => {
+  const products = new Map(routing.products)
+  for (const [app, project] of appProjects) {
+    const site = projects.find((p) => p.id === project)?.site
+    if (site != null && !products.has(app)) products.set(app, site)
+  }
+  return { products, fallback: routing.fallback }
+}
 
 // The last read of a project's overview.
 interface Cached {
@@ -194,8 +230,10 @@ export class RevenueCat extends Context.Service<RevenueCat, {
   // Keeps a v2 secret key to show its project's current totals.
   readonly addKey: (key: string, origin: string) => Effect.Effect<RevenueCatStatus, RevenueCatKeyFailed>
   readonly removeProject: (project: string, origin: string) => Effect.Effect<RevenueCatStatus>
-  // Takes a webhook call: the raw body and its Authorization header.
-  readonly webhook: (body: string, authorization: string | undefined) => Effect.Effect<void, RevenueCatRejection>
+  readonly setProjectSite: (project: string, site: string | null, origin: string) => Effect.Effect<RevenueCatStatus>
+  // Takes a webhook call: the raw body, its Authorization header, and the
+  // project its URL names.
+  readonly webhook: (body: string, authorization: string | undefined, project: string | undefined) => Effect.Effect<void, RevenueCatRejection>
 }>()("smolstat/RevenueCat") {
   static readonly layer = Layer.effect(
     RevenueCat,
@@ -223,11 +261,17 @@ export class RevenueCat extends Context.Service<RevenueCat, {
           .pipe(Effect.asVoid, Effect.orDie)
       const forget = (names: ReadonlyArray<string>) => db.delete(settings).where(inArray(settings.key, [...names])).pipe(Effect.asVoid, Effect.orDie)
 
-      const routingOf = (stored: ReadonlyMap<string, string>) =>
+      // The routes picked by hand, per app.
+      const routingOf = (stored: ReadonlyMap<string, string>): Routing =>
         Option.match(decodeRouting(stored.get(keys.routes) ?? ""), {
           onNone: () => ({ products: new Map<string, string>(), fallback: null }),
           onSome: (parsed) => ({ products: new Map(parsed.apps), fallback: parsed.fallback })
         })
+      const appProjectsOf = (stored: ReadonlyMap<string, string>) =>
+        new Map(Option.getOrElse(decodeAppProjects(stored.get(keys.appProjects) ?? ""), (): ReadonlyArray<readonly [string, string]> => []))
+      // The routes purchases follow: those picked by hand, then each project's.
+      const effectiveRouting = (stored: ReadonlyMap<string, string>) =>
+        withProjects(routingOf(stored), appProjectsOf(stored), projectsOf(stored))
       const appsOf = (stored: ReadonlyMap<string, string>) =>
         new Map(Option.getOrElse(decodeApps(stored.get(keys.apps) ?? ""), (): ReadonlyArray<readonly [string, string | null]> => []))
 
@@ -251,7 +295,7 @@ export class RevenueCat extends Context.Service<RevenueCat, {
 
       // The status is polled every few seconds. A project never read (after a
       // restart) is read now; a stale one in the background, for a later poll.
-      const projectsStatus = Effect.fnUntraced(function* (projects: ReadonlyArray<StoredProject>) {
+      const projectsStatus = Effect.fnUntraced(function* (projects: ReadonlyArray<StoredProject>, url: string) {
         const before = yield* Ref.get(overviews)
         const now = Date.now()
         const first: Array<StoredProject> = []
@@ -270,9 +314,13 @@ export class RevenueCat extends Context.Service<RevenueCat, {
           return {
             id: project.id,
             name: project.name,
+            site: project.site ?? null,
+            url: `${url}?project=${encodeURIComponent(project.id)}`,
+            seenAt: project.seenAt ?? null,
             metrics: last?.result?.metrics ?? [],
             currency: last?.result?.currency ?? "USD",
-            updatedAt: last?.result?.updatedAt ?? null,
+            // RevenueCat may leave out when it computed them; then when smolstat read them
+            updatedAt: last?.result == null ? null : last.result.updatedAt ?? last.at,
             error: last?.error ?? null
           }
         })
@@ -292,6 +340,7 @@ export class RevenueCat extends Context.Service<RevenueCat, {
             where source = 'revenuecat' and site_id = '' and ts >= ${since} group by currency`)
         ]).pipe(Effect.orDie)
         const apps = appsOf(stored)
+        const appProjects = appProjectsOf(stored)
         const ids = new Set([...apps.keys(), ...routing.products.keys(), ...perApp.flatMap((row) => (row.product === null ? [] : [row.product]))])
         const routes: Array<RevenueCatRoute> = [...ids].map((app) => {
           const rows = perApp.filter((row) => row.product === app)
@@ -299,20 +348,22 @@ export class RevenueCat extends Context.Service<RevenueCat, {
             app,
             store: apps.get(app) ?? null,
             site: routing.products.get(app) ?? null,
+            project: appProjects.get(app) ?? null,
             payments: rows.reduce((n, row) => n + row.n, 0),
             revenue: toMoney(rows)
           }
         }).sort((a, b) => b.payments - a.payments || a.app.localeCompare(b.app))
         const base = Option.getOrElse(publicUrl, () => origin).replace(/\/$/, "")
+        const url = `${base}${revenueCatWebhookPath}`
         return {
           connected: secret !== undefined,
-          url: `${base}${revenueCatWebhookPath}`,
+          url,
           authorization: secret === undefined ? null : `Bearer ${secret}`,
           lastEvent: Option.getOrNull(decodeLastEvent(stored.get(keys.lastEvent) ?? "")),
           routes,
           fallback: routing.fallback,
           unrouted: { payments: unrouted.reduce((n, row) => n + row.n, 0), revenue: toMoney(unrouted) },
-          projects: yield* projectsStatus(projectsOf(stored))
+          projects: yield* projectsStatus(projectsOf(stored), url)
         } satisfies RevenueCatStatus
       })
 
@@ -342,26 +393,39 @@ export class RevenueCat extends Context.Service<RevenueCat, {
             Effect.map((result) => ({ project, result })),
             Effect.catch((error) => fail(error.message))
           ))
-        const kept = projectsOf(yield* read()).filter((project) => !found.some((f) => f.id === project.id))
-        yield* write([[keys.projects, encodeProjects([...kept, ...found.map((project) => ({ id: project.id, name: project.name, key: trimmed }))])]])
+        // The webhook writes the projects too, so under its lock.
+        yield* lock.withPermits(1)(Effect.gen(function* () {
+          const before = projectsOf(yield* read())
+          const kept = before.filter((project) => !found.some((f) => f.id === project.id))
+          // A new key for a project already here keeps its site and webhook.
+          const added = found.map((project) => {
+            const old = before.find((p) => p.id === project.id)
+            return { id: project.id, name: project.name, key: trimmed, site: old?.site ?? null, seenAt: old?.seenAt ?? null }
+          })
+          yield* write([[keys.projects, encodeProjects([...kept, ...added])]])
+        }))
         for (const { project, result } of results) yield* remember(project.id, { at: Date.now(), result, error: null })
         return yield* status(origin)
       })
 
       const removeProject = Effect.fn("RevenueCat.removeProject")(function* (project: string, origin: string) {
-        const kept = projectsOf(yield* read()).filter((p) => p.id !== project)
-        yield* (kept.length === 0 ? forget([keys.projects]) : write([[keys.projects, encodeProjects(kept)]]))
+        yield* lock.withPermits(1)(Effect.gen(function* () {
+          const kept = projectsOf(yield* read()).filter((p) => p.id !== project)
+          yield* (kept.length === 0 ? forget([keys.projects]) : write([[keys.projects, encodeProjects(kept)]]))
+        }))
         yield* Ref.update(overviews, (all) => {
           const next = new Map(all)
           next.delete(project)
           return next
         })
+        // Its apps' purchases lose the project's site.
+        yield* reroute()
         return yield* status(origin)
       })
 
       // Re-routes every stored RevenueCat purchase, after the routes change.
       const reroute = Effect.fnUntraced(function* () {
-        const routing = routingOf(yield* read())
+        const routing = effectiveRouting(yield* read())
         const siteList = yield* sites.list
         const rows = yield* db
           .select({ id: payments.id, siteId: payments.siteId, product: payments.product, siteHint: payments.siteHint })
@@ -393,6 +457,16 @@ export class RevenueCat extends Context.Service<RevenueCat, {
         return yield* status(origin)
       })
 
+      const setProjectSite = Effect.fn("RevenueCat.setProjectSite")(function* (project: string, site: string | null, origin: string) {
+        yield* lock.withPermits(1)(Effect.gen(function* () {
+          const projects = projectsOf(yield* read())
+          if (!projects.some((p) => p.id === project)) return
+          yield* write([[keys.projects, encodeProjects(projects.map((p) => (p.id === project ? { ...p, site } : p)))]])
+        }))
+        yield* reroute()
+        return yield* status(origin)
+      })
+
       // The stored copy of a purchase, wherever it was routed.
       const stored = (id: string) =>
         db
@@ -412,7 +486,7 @@ export class RevenueCat extends Context.Service<RevenueCat, {
       const usd = (minor: number) => formatMoney(toMajor(minor, currency), currency)
 
       // Carries out what an event asks for, and says what it did.
-      const apply = Effect.fnUntraced(function* (action: Action, routing: ReturnType<typeof routingOf>) {
+      const apply = Effect.fnUntraced(function* (action: Action, routing: Routing) {
         switch (action._tag) {
           case "Skip":
             return action.reason
@@ -452,7 +526,7 @@ export class RevenueCat extends Context.Service<RevenueCat, {
         }
       })
 
-      const webhook = Effect.fn("RevenueCat.webhook")(function* (body: string, authorization: string | undefined) {
+      const webhook = Effect.fn("RevenueCat.webhook")(function* (body: string, authorization: string | undefined, projectId: string | undefined) {
         const settingsNow = yield* read()
         const secret = settingsNow.get(keys.secret)
         if (secret === undefined) return yield* Effect.fail<RevenueCatRejection>("notConnected")
@@ -469,19 +543,34 @@ export class RevenueCat extends Context.Service<RevenueCat, {
             .where(like(settings.key, `${stripeAccountPrefix}%`))
             .limit(1)
             .pipe(Effect.orDie)
-          const outcome = yield* apply(interpret(event, now, stripeAccounts.length > 0), routingOf(latest))
-          const apps = appsOf(latest)
           const app = event.app_id ?? null
+          // An event on a project's own URL: the project has its webhook, and the app belongs to it.
+          const projects = projectsOf(latest)
+          const project = projects.find((p) => p.id === projectId)
+          const appProjects = appProjectsOf(latest)
+          const linked = project !== undefined && app !== null && appProjects.get(app) !== project.id
+          if (linked) appProjects.set(app, project.id)
+          const routing = withProjects(routingOf(latest), appProjects, projects)
+          const outcome = yield* apply(interpret(event, now, stripeAccounts.length > 0), routing)
+          const apps = appsOf(latest)
           const changed = app !== null && event.type !== "TEST" && apps.get(app) !== (event.store ?? null)
           if (changed) apps.set(app, event.store ?? null)
           yield* write([
             [keys.lastEvent, encodeLastEvent({ type: event.type, at: now, app, environment: event.environment ?? null, outcome })],
-            ...(changed ? [[keys.apps, encodeApps([...apps])] as const] : [])
+            ...(changed ? [[keys.apps, encodeApps([...apps])] as const] : []),
+            ...(linked ? [[keys.appProjects, encodeAppProjects([...appProjects])] as const] : []),
+            ...(project === undefined
+              ? []
+              : [[keys.projects, encodeProjects(projects.map((p) => (p.id === project.id ? { ...p, seenAt: now } : p)))] as const])
           ])
-        }))
+          return linked
+        })).pipe(
+          // Purchases the app sent before, through the shared URL, follow its project too.
+          Effect.flatMap((linked) => (linked ? reroute() : Effect.void))
+        )
       })
 
-      return RevenueCat.of({ status, connect, disconnect, setRoutes, addKey, removeProject, webhook })
+      return RevenueCat.of({ status, connect, disconnect, setRoutes, addKey, removeProject, setProjectSite, webhook })
     })
   )
 }

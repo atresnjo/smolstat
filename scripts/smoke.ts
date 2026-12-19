@@ -305,6 +305,35 @@ try {
       }
       const status = await (await api("/api/revenuecat")).json()
       if (JSON.stringify(status).includes("sk_smoke_good")) throw new Error("the status shows the key")
+      if (project.seenAt !== null || !project.url.endsWith("/api/revenuecat/webhook?project=proj_smoke")) {
+        throw new Error(`unexpected project webhook ${JSON.stringify(project)}`)
+      }
+    })
+
+    await step("a RevenueCat project's purchases go to its product", async () => {
+      expectStatus(await api("/api/sites", { method: "POST", body: JSON.stringify({ id: "smoke-app", domain: "app.smoke.test" }) }), 200, "second site")
+      const { authorization } = await (await api("/api/revenuecat")).json()
+      const post = (url: string, event: RevenueCatEvent) =>
+        fetch(url, { method: "POST", headers: { "content-type": "application/json", authorization }, body: JSON.stringify({ api_version: "1.0", event }) })
+      const shared = `${base}/api/revenuecat/webhook`
+      const own = `${shared}?project=proj_smoke`
+      const purchase = (app: string, transaction: string) => ({
+        type: "INITIAL_PURCHASE", app_id: app, app_user_id: "user-9", transaction_id: transaction, product_id: "pro_yearly",
+        price: 20, purchased_at_ms: Date.now(), environment: "PRODUCTION", store: "APP_STORE"
+      })
+      // Before the project has a product, and through the shared URL: unrouted.
+      expectStatus(await post(shared, purchase("app_ios", "rc-ios-1")), 200, "purchase on the shared URL")
+      const picked = await api("/api/revenuecat/projects/site", { method: "PUT", body: JSON.stringify({ project: "proj_smoke", site: "smoke-app" }) })
+      if ((await picked.json()).projects[0]?.site !== "smoke-app") throw new Error("the project's product didn't stick")
+      // The project's own URL ties app_ios to it, which moves the earlier purchase too.
+      expectStatus(await post(own, { type: "TEST", app_id: "app_ios" }), 200, "test event on the project's URL")
+      expectStatus(await post(own, purchase("app_android", "rc-android-1")), 200, "purchase on the project's URL")
+      const revenue = await (await api("/api/revenue/smoke-app?range=24h")).json()
+      if (revenue.payments !== 2 || revenue.totals[0]?.amount !== 40) throw new Error(`the project's purchases aren't on its product: ${JSON.stringify(revenue)}`)
+      const after = await (await api("/api/revenuecat")).json()
+      if (after.projects[0]?.seenAt === null) throw new Error("the project's webhook isn't marked as seen")
+      const ios = after.routes.find((route: { app: string }) => route.app === "app_ios")
+      if (ios?.project !== "proj_smoke") throw new Error(`app_ios isn't tied to its project: ${JSON.stringify(after.routes)}`)
       const removed = await api("/api/revenuecat/projects/remove", { method: "POST", body: JSON.stringify({ project: "proj_smoke" }) })
       if ((await removed.json()).projects.length !== 0) throw new Error("the project is still there")
     })

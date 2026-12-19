@@ -161,7 +161,8 @@ const RevenueCatHandlers = HttpApiBuilder.group(
       disconnect: ({ request }) => revenueCat.disconnect(originOf(request)),
       routes: ({ payload, request }) => revenueCat.setRoutes(payload.routes, payload.fallback, originOf(request)),
       addKey: ({ payload, request }) => revenueCat.addKey(payload.key, originOf(request)),
-      removeProject: ({ payload, request }) => revenueCat.removeProject(payload.project, originOf(request))
+      removeProject: ({ payload, request }) => revenueCat.removeProject(payload.project, originOf(request)),
+      projectSite: ({ payload, request }) => revenueCat.setProjectSite(payload.project, payload.site, originOf(request))
     })
   })
 )
@@ -202,7 +203,9 @@ const RevenueCatWebhookRoutes = HttpRouter.use(Effect.fnUntraced(function* (rout
   yield* router.add("POST", revenueCatWebhookPath, (request) =>
     request.text.pipe(
       Effect.orElseSucceed(() => ""),
-      Effect.flatMap((body) => revenueCat.webhook(body, request.headers["authorization"])),
+      Effect.flatMap((body) =>
+        revenueCat.webhook(body, request.headers["authorization"], new URL(request.url, "http://local").searchParams.get("project") ?? undefined)
+      ),
       Effect.as(HttpServerResponse.empty({ status: 200 })),
       Effect.catch((rejection) => Effect.succeed(HttpServerResponse.text(refusals[rejection][1], { status: refusals[rejection][0] })))
     ))
