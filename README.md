@@ -230,7 +230,9 @@ or `POST /api/payments/:site` with the same JSON. Sending an id again replaces t
 
 The token is in the dashboard under the info button.
 
-Tools: `get_sites_summary` (every site at once, with revenue), `list_sites`, `get_overview`, `get_breakdown`, `query_events`, `list_event_names`, `get_event_properties`, `get_funnel`, `find_people` and `get_person` (with what each person paid), `get_revenue`, `list_payments` and `get_stripe_status`.
+Tools: `get_sites_summary` (every site at once, with revenue), `list_sites`, `get_overview`, `get_breakdown` (optionally only the visits with an event, or one country), `query_events` (each event with its visit's referrer, UTM tags and landing page), `list_event_names`, `get_event_properties`, `get_funnel`, `get_journey` (one person's visits and events, from before they signed in), `find_people` and `get_person` (with what each person paid), `get_revenue`, `list_payments` and `get_stripe_status`.
+
+So "where did this week's sign-ups come from?" is `get_breakdown` with `dimension: referrers, event: signup`.
 
 ## License
 

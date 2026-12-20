@@ -263,6 +263,8 @@ const Detail = (h: H, row: EventRow) => {
         Field("Session", row.sessionId),
         Field("Visitor", row.visitor),
         row.userId !== null && Field("User id", row.userId),
+        Field("Came from", row.referrer ?? row.utmSource ?? "Direct / none"),
+        row.entryPath !== null && Field("Landed on", row.entryPath),
         ...props.map(([key, value]) => Field(key, String(value)))
       )
     )
