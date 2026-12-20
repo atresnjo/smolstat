@@ -2,7 +2,7 @@
   "name": "smolstat",
   "type": "module",
   "private": true,
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "license": "MIT",
   "scripts": {
     "dev": "bun scripts/build-assets.ts --watch & bun --watch src/server/main.ts",
