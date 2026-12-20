@@ -65,7 +65,14 @@ const presetSet = new Set<string>(presets)
 
 export const isRange = (range: string) => presetSet.has(range) || lastDays(range) !== undefined || customDays(range) !== undefined
 
-export const Range = Schema.String.check(Schema.makeFilter((range: string) => isRange(range)))
+const rangeFormat =
+  "30m, 1h, 24h, today, yesterday, Nd for the last N days with today included (7d, 30d, 90d…), 3mo, 6mo, 12mo, mtd (month to date), lastmonth, ytd (year to date), lastyear, or a custom YYYY-MM-DD~YYYY-MM-DD with a tilde and both days included. Days are UTC."
+
+// The description goes on the string before the check: Effect drops one added
+// after it, so MCP clients saw a bare string and had to guess the format.
+export const Range = Schema.String.annotate({ description: `Time window: ${rangeFormat}` }).check(
+  Schema.makeFilter((range: string) => isRange(range) || `Expected a range: ${rangeFormat}`)
+)
 export type Range = typeof Range.Type
 
 export interface Step {

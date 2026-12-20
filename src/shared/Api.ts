@@ -88,7 +88,13 @@ export const EventRow = Schema.Struct({
   browser: Schema.NullOr(Schema.String),
   os: Schema.NullOr(Schema.String),
   device: Schema.NullOr(Schema.String),
-  props: Schema.NullOr(Props)
+  props: Schema.NullOr(Props),
+  // from the visit the event belongs to
+  referrer: Schema.NullOr(Schema.String),
+  utmSource: Schema.NullOr(Schema.String),
+  utmMedium: Schema.NullOr(Schema.String),
+  utmCampaign: Schema.NullOr(Schema.String),
+  entryPath: Schema.NullOr(Schema.String)
 })
 export interface EventRow extends Schema.Schema.Type<typeof EventRow> {}
 
@@ -105,6 +111,8 @@ export const EventFilters = Schema.Struct({
   person: Schema.optional(Schema.String),
   // "key=value" on the event's properties
   prop: Schema.optional(Schema.String),
+  // substring of the visit's referrer or UTM source, such as reddit
+  source: Schema.optional(Schema.String),
   limit: Schema.optional(Schema.Number)
 })
 export interface EventFilters extends Schema.Schema.Type<typeof EventFilters> {}
@@ -114,6 +122,39 @@ export const EventPage = Schema.Struct({
   total: Schema.Number
 })
 export interface EventPage extends Schema.Schema.Type<typeof EventPage> {}
+
+// One visit and what happened in it, for a person's journey.
+export const JourneyVisit = Schema.Struct({
+  sessionId: Schema.String,
+  visitor: Schema.String,
+  startTs: Schema.Number,
+  endTs: Schema.Number,
+  referrer: Schema.NullOr(Schema.String),
+  utmSource: Schema.NullOr(Schema.String),
+  utmMedium: Schema.NullOr(Schema.String),
+  utmCampaign: Schema.NullOr(Schema.String),
+  entryPath: Schema.NullOr(Schema.String),
+  country: Schema.NullOr(Schema.String),
+  device: Schema.NullOr(Schema.String),
+  events: Schema.Array(Schema.Struct({
+    ts: Schema.Number,
+    name: Schema.String,
+    path: Schema.String,
+    userId: Schema.NullOr(Schema.String),
+    props: Schema.NullOr(Props)
+  }))
+})
+export interface JourneyVisit extends Schema.Schema.Type<typeof JourneyVisit> {}
+
+export const Journey = Schema.Struct({
+  // the identified user, when the start point has one
+  userId: Schema.NullOr(Schema.String),
+  // earliest first
+  visits: Schema.Array(JourneyVisit),
+  // all the visits found, when there were more than `visits` holds
+  total: Schema.Number
+})
+export interface Journey extends Schema.Schema.Type<typeof Journey> {}
 
 export const Facets = Schema.Struct({
   names: Schema.Array(Row),

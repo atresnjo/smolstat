@@ -6,6 +6,8 @@ import {
   type EventPage,
   type EventRow,
   type Facets,
+  type Journey,
+  type JourneyVisit,
   type Money,
   type PeoplePage,
   type Person,
@@ -33,6 +35,18 @@ export interface FunnelStep {
   readonly visitors: number
 }
 
+// Narrows a breakdown to the visits where an event happened, or to a country.
+export interface BreakdownFilters {
+  readonly event?: string | undefined
+  readonly country?: string | undefined
+}
+
+// Where a journey starts: a person, a visit, or one event.
+export type JourneyStart =
+  | { readonly userId: string }
+  | { readonly sessionId: string }
+  | { readonly eventId: number }
+
 export interface PropertySummary {
   readonly key: string
   readonly values: ReadonlyArray<{ readonly value: string; readonly count: number }>
@@ -42,13 +56,20 @@ export class Analytics extends Context.Service<Analytics, {
   readonly stats: (siteId: string, range: Range) => Effect.Effect<Stats, SiteNotFound>
   // The totals, the previous span's totals and the series, without breakdowns.
   readonly headline: (siteId: string, range: Range) => Effect.Effect<Pick<Stats, "totals" | "previous" | "series">, SiteNotFound>
-  readonly breakdown: (siteId: string, range: Range, dimension: Dimension, limit: number) => Effect.Effect<ReadonlyArray<Row>, SiteNotFound>
+  readonly breakdown: (
+    siteId: string,
+    range: Range,
+    dimension: Dimension,
+    limit: number,
+    filters?: BreakdownFilters
+  ) => Effect.Effect<ReadonlyArray<Row>, SiteNotFound>
   readonly events: (siteId: string, filters: EventFilters) => Effect.Effect<EventPage, SiteNotFound>
   readonly facets: (siteId: string, range: Range) => Effect.Effect<Facets, SiteNotFound>
   readonly people: (siteId: string, query: { readonly q?: string | undefined; readonly limit?: number | undefined }) => Effect.Effect<PeoplePage, SiteNotFound>
   readonly person: (siteId: string, userId: string) => Effect.Effect<Person, SiteNotFound | PersonNotFound>
   readonly properties: (siteId: string, range: Range, event: string) => Effect.Effect<ReadonlyArray<PropertySummary>, SiteNotFound>
   readonly funnel: (siteId: string, range: Range, steps: ReadonlyArray<string>) => Effect.Effect<ReadonlyArray<FunnelStep>, SiteNotFound>
+  readonly journey: (siteId: string, start: JourneyStart, limit: number) => Effect.Effect<Journey, SiteNotFound>
 }>()("smolstat/Analytics") {
   static readonly layer = Layer.effect(
     Analytics,
@@ -243,11 +264,49 @@ export class Analytics extends Context.Service<Analytics, {
         return { totals, previous, series }
       })
 
-      const breakdown = Effect.fn("Analytics.breakdown")(function* (siteId: string, range: Range, dimension: Dimension, limit: number) {
+      // With a filter, the rollups can't answer, so it reads the visits and
+      // events of the range. The event filter keeps the visits it happened in.
+      const filteredDimension = (siteId: string, from: number, to: number, dimension: Dimension, limit: number, filters: BreakdownFilters) => {
+        const country = filters.country ? sql`and country = ${filters.country}` : sql``
+        const eventVisits = filters.event
+          ? sql`select session_id from ${events} indexed by events_site_name_ts
+                where site_id = ${siteId} and name = ${filters.event} and ts >= ${from} and ts < ${to}`
+          : undefined
+        if (dimension === "pages" || dimension === "events") {
+          return db.all<RawRow>(sql`
+            select ${dimension === "pages" ? sql.raw("path") : sql.raw("name")} as name, count(distinct visitor) as visitors, count(*) as count
+            from ${events}
+            where site_id = ${siteId} and ts >= ${from} and ts < ${to} and ${dimension === "pages" ? sql`name = 'pageview'` : sql`name != 'pageview'`}
+              ${country} ${eventVisits ? sql`and session_id in (${eventVisits})` : sql``}
+            group by 1 order by 2 desc, 3 desc limit ${limit}`)
+        }
+        const [, column, fallback] = sessionColumns.find(([d]) => d === dimension) ?? sessionColumns[0]!
+        const value = fallback === undefined ? sql.raw(column) : sql`coalesce(${sql.raw(column)}, ${fallback})`
+        // With an event, the visits it happened in, even one that started before the range.
+        const which = eventVisits ? sql`id in (${eventVisits})` : sql`start_ts >= ${from} and start_ts < ${to}`
+        return db.all<RawRow>(sql`
+          select ${value} as name, count(distinct visitor) as visitors, count(*) as count from ${sessions}
+          where site_id = ${siteId} and ${which} ${country}
+            ${fallback === undefined ? sql`and ${sql.raw(column)} is not null` : sql``}
+          group by 1 order by 2 desc, 3 desc limit ${limit}`)
+      }
+
+      const breakdown = Effect.fn("Analytics.breakdown")(function* (
+        siteId: string,
+        range: Range,
+        dimension: Dimension,
+        limit: number,
+        filters: BreakdownFilters = {}
+      ) {
         yield* requireSite(siteId)
         const { since, until } = window(range)
+        const capped = Math.min(Math.max(limit, 1), 100)
+        if (filters.event || filters.country) {
+          const rows = yield* filteredDimension(siteId, since, until, dimension, capped, filters).pipe(Effect.orDie)
+          return rows.map((row) => ({ name: row.name ?? "(none)", visitors: row.visitors, count: row.count }))
+        }
         const rolledUntil = yield* rollups_.rolledUntil(siteId)
-        return yield* dimensionBetween(siteId, since, until, rolledUntil, dimension, Math.min(Math.max(limit, 1), 100)).pipe(Effect.orDie)
+        return yield* dimensionBetween(siteId, since, until, rolledUntil, dimension, capped).pipe(Effect.orDie)
       })
 
       const eventWhere = (siteId: string, filters: EventFilters) => {
@@ -264,9 +323,18 @@ export class Analytics extends Context.Service<Analytics, {
           filters.device ? eq(events.device, filters.device) : undefined,
           filters.path ? like(events.path, `%${escapeLike(filters.path)}%`) : undefined,
           filters.person ? eq(events.userId, filters.person) : undefined,
-          prop ? sql`cast(json_extract(${events.props}, ${prop.path}) as text) = ${prop.value}` : undefined
+          prop ? sql`cast(json_extract(${events.props}, ${prop.path}) as text) = ${prop.value}` : undefined,
+          filters.source
+            ? or(
+              like(sessions.referrer, `%${escapeLike(filters.source)}%`),
+              like(sessions.utmSource, `%${escapeLike(filters.source)}%`)
+            )
+            : undefined
         )
       }
+
+      // An event's visit, for its referrer, UTM tags and landing page.
+      const visitOf = and(eq(sessions.id, events.sessionId), eq(sessions.siteId, events.siteId))
 
       const eventsPage = Effect.fn("Analytics.events")(function* (siteId: string, filters: EventFilters) {
         yield* requireSite(siteId)
@@ -274,16 +342,30 @@ export class Analytics extends Context.Service<Analytics, {
         const limit = Math.min(Math.max(filters.limit ?? 50, 1), 500)
         const [found, count] = yield* Effect.all([
           db
-            .select({ event: events, email: sql<string | null>`nullif(${profiles.traits}->>'email', '')` })
+            .select({
+              event: events,
+              email: sql<string | null>`nullif(${profiles.traits}->>'email', '')`,
+              visit: {
+                referrer: sessions.referrer,
+                utmSource: sessions.utmSource,
+                utmMedium: sessions.utmMedium,
+                utmCampaign: sessions.utmCampaign,
+                entryPath: sessions.entryPath
+              }
+            })
             .from(events)
+            .leftJoin(sessions, visitOf)
             .leftJoin(profiles, and(eq(profiles.siteId, events.siteId), eq(profiles.userId, events.userId)))
             .where(where)
             .orderBy(desc(events.ts), desc(events.id))
             .limit(limit),
-          db.select({ n: sql<number>`count(*)` }).from(events).where(where)
+          // The count joins the visit only when the filter needs it.
+          filters.source
+            ? db.select({ n: sql<number>`count(*)` }).from(events).leftJoin(sessions, visitOf).where(where)
+            : db.select({ n: sql<number>`count(*)` }).from(events).where(where)
         ]).pipe(Effect.orDie)
         return {
-          rows: found.map(({ event, email }) => toEventRow(event, email)),
+          rows: found.map(({ event, email, visit }) => toEventRow(event, email, visit)),
           total: count[0]?.n ?? 0
         } satisfies EventPage
       })
@@ -377,37 +459,109 @@ export class Analytics extends Context.Service<Analytics, {
 
       // Each step counts the people who did it after the previous one. A person
       // is the identified user when there is one, else the anonymous visitor.
+      // Events from before someone signs in carry no user id, so a visitor who
+      // signs in during the range counts as that user for all their events:
+      // signup_view → signup follows the same person across the sign-up.
       const funnel = Effect.fn("Analytics.funnel")(function* (siteId: string, range: Range, steps: ReadonlyArray<string>) {
         yield* requireSite(siteId)
+        if (steps.length === 0) return []
         const { since, until } = window(range)
-        const personKey = sql`coalesce(${events.userId}, ${events.visitor})`
         const matches = (step: string) => {
           const [name, path] = step.startsWith("pageview:") ? ["pageview", step.slice("pageview:".length)] : [step, undefined]
-          return and(eq(events.name, name), path ? eq(events.path, path) : undefined)
+          return path === undefined ? sql`name = ${name}` : sql`name = ${name} and path = ${path}`
         }
-        const results: Array<FunnelStep> = []
-        let previous: SQL | undefined
-        for (const [index, step] of steps.entries()) {
-          const current = previous === undefined
-            ? sql`select ${personKey} as person, min(${events.ts}) as ts from ${events}
-                  where ${events.siteId} = ${siteId} and ${events.ts} >= ${since} and ${events.ts} < ${until} and ${matches(step)}
-                  group by person`
-            : sql`select ${personKey} as person, min(${events.ts}) as ts from ${events}
-                  join (${previous}) as prev on prev.person = ${personKey} and ${events.ts} > prev.ts
-                  where ${events.siteId} = ${siteId} and ${events.ts} >= ${since} and ${events.ts} < ${until} and ${matches(step)}
-                  group by person`
-          const counted = yield* db.get<{ n: number }>(sql`select count(*) as n from (${current})`).pipe(Effect.orDie)
-          results.push({ step, visitors: counted?.n ?? 0 })
-          if ((counted?.n ?? 0) === 0) {
-            for (const rest of steps.slice(index + 1)) results.push({ step: rest, visitors: 0 })
-            break
-          }
-          previous = current
-        }
-        return results
+        const inRange = sql`site_id = ${siteId} and ts >= ${since} and ts < ${until}`
+        const names = [...new Set(steps.map((step) => step.startsWith("pageview:") ? "pageview" : step))]
+        const ctes = steps.map((step, index) =>
+          index === 0
+            ? sql`s0 as (select person, min(ts) as ts from stitched where ${matches(step)} group by person)`
+            : sql`${sql.raw(`s${index}`)} as (
+                select stitched.person, min(stitched.ts) as ts from stitched
+                join ${sql.raw(`s${index - 1}`)} as prev on prev.person = stitched.person and stitched.ts > prev.ts
+                where ${matches(step)} group by stitched.person)`
+        )
+        const counts = steps.map((_, index) => sql`(select count(*) from ${sql.raw(`s${index}`)}) as ${sql.raw(`c${index}`)}`)
+        const row = yield* db.get<Record<string, number>>(sql`
+          with signedIn as (
+            select visitor, min(user_id) as user_id from ${events} where ${inRange} and user_id is not null group by visitor
+          ),
+          stitched as materialized (
+            select e.name, e.path, e.ts, coalesce(e.user_id, signedIn.user_id, e.visitor) as person
+            from ${events} as e left join signedIn on signedIn.visitor = e.visitor
+            where e.site_id = ${siteId} and e.ts >= ${since} and e.ts < ${until}
+              and e.name in (${sql.join(names.map((name) => sql`${name}`), sql`, `)})
+          ),
+          ${sql.join(ctes, sql`, `)}
+          select ${sql.join(counts, sql`, `)}`).pipe(Effect.orDie)
+        return steps.map((step, index) => ({ step, visitors: row?.[`c${index}`] ?? 0 }))
       })
 
-      return Analytics.of({ stats, headline, breakdown, events: eventsPage, facets, people, person, properties, funnel })
+      // A person's visits in order, each with its referrer, landing page and
+      // events. From a visit or an event it follows the same visitor (whose id
+      // is the same for a day on the web) and, once they signed in, the user.
+      const journey = Effect.fn("Analytics.journey")(function* (siteId: string, start: JourneyStart, limit: number) {
+        yield* requireSite(siteId)
+        const capped = Math.min(Math.max(limit, 1), 50)
+        const anchor = "userId" in start
+          ? { userId: start.userId, visitor: undefined }
+          : yield* Effect.gen(function* () {
+            const [found] = "sessionId" in start
+              ? yield* db.select({ visitor: sessions.visitor, userId: sessions.userId }).from(sessions)
+                .where(and(eq(sessions.siteId, siteId), eq(sessions.id, start.sessionId)))
+              : yield* db.select({ visitor: events.visitor, userId: sql<string | null>`coalesce(${events.userId}, ${sessions.userId})` })
+                .from(events).leftJoin(sessions, and(eq(sessions.id, events.sessionId), eq(sessions.siteId, events.siteId)))
+                .where(and(eq(events.siteId, siteId), eq(events.id, start.eventId)))
+            return { userId: found?.userId ?? null, visitor: found?.visitor }
+          }).pipe(Effect.orDie)
+        if (anchor.userId === null && anchor.visitor === undefined) return { userId: null, visits: [], total: 0 } satisfies Journey
+        // The visitors the user was seen as, so visits from before they signed in count too.
+        const visitors = anchor.userId === null
+          ? [anchor.visitor!]
+          : yield* db.selectDistinct({ visitor: events.visitor }).from(events)
+            .where(and(eq(events.siteId, siteId), eq(events.userId, anchor.userId)))
+            .pipe(Effect.orDie, Effect.map((rows) => [...new Set([...rows.map((row) => row.visitor), ...(anchor.visitor ? [anchor.visitor] : [])])]))
+        const whose = and(
+          eq(sessions.siteId, siteId),
+          or(
+            visitors.length > 0 ? sql`${sessions.visitor} in (${sql.join(visitors.map((v) => sql`${v}`), sql`, `)})` : undefined,
+            anchor.userId === null ? undefined : eq(sessions.userId, anchor.userId)
+          )
+        )
+        const [visits, count] = yield* Effect.all([
+          db.select().from(sessions).where(whose).orderBy(sessions.startTs).limit(capped),
+          db.select({ n: sql<number>`count(*)` }).from(sessions).where(whose)
+        ]).pipe(Effect.orDie)
+        const ids = visits.map((visit) => visit.id)
+        const happened = ids.length === 0 ? [] : yield* db
+          .select({ sessionId: events.sessionId, ts: events.ts, name: events.name, path: events.path, userId: events.userId, props: events.props })
+          .from(events)
+          .where(and(eq(events.siteId, siteId), sql`${events.sessionId} in (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})`))
+          .orderBy(events.ts, events.id)
+          .limit(2000)
+          .pipe(Effect.orDie)
+        return {
+          userId: anchor.userId,
+          visits: visits.map((visit): JourneyVisit => ({
+            sessionId: visit.id,
+            visitor: visit.visitor,
+            startTs: visit.startTs,
+            endTs: visit.endTs,
+            referrer: visit.referrer,
+            utmSource: visit.utmSource,
+            utmMedium: visit.utmMedium,
+            utmCampaign: visit.utmCampaign,
+            entryPath: visit.entryPath,
+            country: visit.country,
+            device: visit.device,
+            events: happened
+              .filter((event) => event.sessionId === visit.id)
+              .map(({ ts, name, path, userId, props }) => ({ ts, name, path, userId, props: parseProps(props) }))
+          })),
+          total: count[0]?.n ?? 0
+        } satisfies Journey
+      })
+
+      return Analytics.of({ stats, headline, breakdown, events: eventsPage, facets, people, person, properties, funnel, journey })
     })
   )
 }
@@ -444,7 +598,15 @@ const decodeProps = Schema.decodeUnknownOption(Schema.fromJsonString(Props))
 const parseProps = (input: string | null): Props | null =>
   input === null ? null : Option.getOrNull(decodeProps(input))
 
-const toEventRow = (row: typeof events.$inferSelect, email: string | null): EventRow => ({
+interface VisitColumns {
+  readonly referrer: string | null
+  readonly utmSource: string | null
+  readonly utmMedium: string | null
+  readonly utmCampaign: string | null
+  readonly entryPath: string | null
+}
+
+const toEventRow = (row: typeof events.$inferSelect, email: string | null, visit: VisitColumns | null): EventRow => ({
   id: row.id,
   ts: row.ts,
   name: row.name,
@@ -457,7 +619,12 @@ const toEventRow = (row: typeof events.$inferSelect, email: string | null): Even
   browser: row.browser,
   os: row.os,
   device: row.device,
-  props: parseProps(row.props)
+  props: parseProps(row.props),
+  referrer: visit?.referrer ?? null,
+  utmSource: visit?.utmSource ?? null,
+  utmMedium: visit?.utmMedium ?? null,
+  utmCampaign: visit?.utmCampaign ?? null,
+  entryPath: visit?.entryPath ?? null
 })
 
 const toPerson = (row: typeof profiles.$inferSelect, events: number, revenue: ReadonlyArray<Money>): Person => ({

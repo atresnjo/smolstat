@@ -4,6 +4,7 @@ import {
   Dimension,
   EventPage,
   Facets,
+  Journey,
   PaymentPage,
   PeoplePage,
   Person,
@@ -25,10 +26,8 @@ import { Stripe } from "./Stripe.ts"
 import { siteSummaries } from "./Summary.ts"
 
 const site = Schema.String.annotate({ description: "Site id, from list_sites" })
-const range = Range.annotate({
-  description:
-    "Time window: 30m, 1h, 24h, today, yesterday, Nd for the last N days (7d, 30d, 90d…), 3mo, 6mo, 12mo, mtd (month to date), lastmonth, ytd (year to date), lastyear, or a custom YYYY-MM-DD~YYYY-MM-DD with both days included. Days are UTC."
-})
+// Range carries its own description of the format.
+const range = Range
 const failure = Schema.Union([SiteNotFound, PersonNotFound])
 
 const ListSites = Tool.make("list_sites", {
@@ -82,11 +81,13 @@ const GetOverview = Tool.make("get_overview", {
 
 const GetBreakdown = Tool.make("get_breakdown", {
   description:
-    "Top values of one dimension with visitors and counts: pages, entryPages, exitPages, referrers, utmSources, utmMediums, utmCampaigns, countries (ISO codes), browsers, os, devices, languages, or events (custom event names).",
+    "Top values of one dimension with visitors and counts: pages, entryPages, exitPages, referrers, utmSources, utmMediums, utmCampaigns, countries (ISO codes), browsers, os, devices, languages, or events (custom event names). With event, only the visits where that event happened, so dimension referrers with event signup gives where sign-ups came from.",
   parameters: Schema.Struct({
     site,
     range,
     dimension: Dimension,
+    event: Schema.optional(Schema.String.annotate({ description: "Only visits where this event happened, such as signup" })),
+    country: Schema.optional(Schema.String.annotate({ description: "Only this country, an ISO 3166-1 alpha-2 code such as DE" })),
     limit: Schema.optional(Schema.Number.annotate({ description: "1 to 100, default 20" }))
   }),
   success: Schema.Array(Row),
@@ -96,7 +97,7 @@ const GetBreakdown = Tool.make("get_breakdown", {
 
 const QueryEvents = Tool.make("query_events", {
   description:
-    "Raw events, newest first, with path, person, country, device and properties. Every filter is optional and exact, except path, which matches a substring.",
+    "Raw events, newest first, with path, person, country, device and properties, and the referrer, UTM tags and landing page (entryPath) of the visit each happened in. Every filter is optional and exact, except path and source, which match a substring.",
   parameters: Schema.Struct({
     site,
     range,
@@ -108,6 +109,7 @@ const QueryEvents = Tool.make("query_events", {
     path: Schema.optional(Schema.String),
     person: Schema.optional(Schema.String.annotate({ description: "User id" })),
     prop: Schema.optional(Schema.String.annotate({ description: "Property filter as key=value, such as plan=pro" })),
+    source: Schema.optional(Schema.String.annotate({ description: "Substring of the visit's referrer or UTM source, such as reddit" })),
     limit: Schema.optional(Schema.Number.annotate({ description: "1 to 500, default 50" }))
   }),
   success: EventPage,
@@ -136,7 +138,7 @@ const GetEventProperties = Tool.make("get_event_properties", {
 
 const GetFunnel = Tool.make("get_funnel", {
   description:
-    "How many people did each step after the one before, in order, within the range. A step is an event name, or pageview:/path for a page.",
+    "How many people did each step after the one before, in order, within the range. A step is an event name, or pageview:/path for a page. A visitor who signs in during the range is one person with that user, so steps before and after signing in connect.",
   parameters: Schema.Struct({
     site,
     range,
@@ -167,6 +169,21 @@ const GetPerson = Tool.make("get_person", {
   failureMode: "return"
 }).annotate(Tool.Readonly, true)
 
+const GetJourney = Tool.make("get_journey", {
+  description:
+    "A person's visits, earliest first, each with its referrer, UTM tags, landing page, country, device and the events in it. Start from a userId, a sessionId, or an eventId from query_events. Visits from before they signed in count, from the same visitor id (the same for a day on the web).",
+  parameters: Schema.Struct({
+    site,
+    userId: Schema.optional(Schema.String),
+    sessionId: Schema.optional(Schema.String),
+    eventId: Schema.optional(Schema.Number),
+    limit: Schema.optional(Schema.Number.annotate({ description: "Visits, 1 to 50, default 20" }))
+  }),
+  success: Journey,
+  failure,
+  failureMode: "return"
+}).annotate(Tool.Readonly, true)
+
 export const SmolstatToolkit = Toolkit.make(
   ListSites,
   GetSitesSummary,
@@ -180,7 +197,8 @@ export const SmolstatToolkit = Toolkit.make(
   GetEventProperties,
   GetFunnel,
   FindPeople,
-  GetPerson
+  GetPerson,
+  GetJourney
 )
 
 const ToolHandlers = SmolstatToolkit.toLayer(
@@ -197,13 +215,20 @@ const ToolHandlers = SmolstatToolkit.toLayer(
       list_payments: ({ site, ...query }) => payments.list(site, query),
       get_stripe_status: () => stripe.status,
       get_overview: ({ site, range }) => analytics.stats(site, range),
-      get_breakdown: ({ site, range, dimension, limit }) => analytics.breakdown(site, range, dimension, limit ?? 20),
+      get_breakdown: ({ site, range, dimension, limit, event, country }) =>
+        analytics.breakdown(site, range, dimension, limit ?? 20, { event, country }),
       query_events: ({ site, ...filters }) => analytics.events(site, filters),
       list_event_names: ({ site, range }) => analytics.facets(site, range),
       get_event_properties: ({ site, range, event }) => analytics.properties(site, range, event),
       get_funnel: ({ site, range, steps }) => analytics.funnel(site, range, steps),
       find_people: ({ site, search, limit }) => analytics.people(site, { q: search, limit }),
-      get_person: ({ site, userId }) => analytics.person(site, userId)
+      get_person: ({ site, userId }) => analytics.person(site, userId),
+      get_journey: ({ site, userId, sessionId, eventId, limit }) =>
+        analytics.journey(
+          site,
+          userId !== undefined ? { userId } : sessionId !== undefined ? { sessionId } : { eventId: eventId ?? -1 },
+          limit ?? 20
+        )
     })
   })
 )
@@ -213,7 +238,7 @@ export const McpRoutes = McpServer.layerHttp({
   name: "smolstat",
   version: "1.0.0",
   instructions:
-    "smolstat is a small self-hosted web analytics server that also records each site's revenue. Start with get_sites_summary for every site at once, or list_sites then get_overview for one. get_revenue and list_payments cover money; people carry what they paid. Countries are ISO codes. Times are Unix milliseconds, UTC. Money is in major units per ISO currency.",
+    "smolstat is a small self-hosted web analytics server that also records each site's revenue. Start with get_sites_summary for every site at once, or list_sites then get_overview for one. get_revenue and list_payments cover money; people carry what they paid. For where a sign-up came from, query_events rows carry their visit's referrer, get_breakdown takes an event, and get_journey shows one person's visits. Countries are ISO codes. Times are Unix milliseconds, UTC. Money is in major units per ISO currency.",
   path: "/mcp",
   protocols: [McpProtocol.v2025_06_18, McpProtocol.v2025_03_26, McpProtocol.v2025_11_25],
   registrations: McpServer.toolkit(SmolstatToolkit)
