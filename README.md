@@ -45,9 +45,9 @@ It costs next to nothing on either end. The server keeps who is live in memory (
 
 In production, the process uses about 11 MB after a day of live traffic and around 15 MB right after start. A burst of 20,000 events peaks at 34 MB.
 
-The Docker image runs Bun with the JIT off, which is most of the savings. Set `BUN_JSC_useJIT=1` if you need more than ~2,000 events/s per core (JIT does ~4,500, at ~45 MB).
+The Docker image compiles the server to machine code ahead of time (Bun's `--aot`) and runs it with the JIT off. It ingests ~4,000 events/s on one core and uses almost no CPU while idle. The image is linux/amd64 only; on another platform, build it there with `docker build`.
 
-`docker stats` will show more over time, because it counts the kernel's cache of the 110 MB binary. That cache is not app memory and gets freed when the host needs it.
+`docker stats` will show more over time, because it counts the kernel's cache of the 93 MB binary. That cache is not app memory and gets freed when the host needs it.
 
 ## Run
 
@@ -57,7 +57,7 @@ bun run geoip   # optional, country lookup
 bun run dev     # http://localhost:3000
 ```
 
-Build a binary with `bun run build` (outputs `dist/smolstat`), or use Docker:
+Build a binary with `bun run build` (outputs `dist/smolstat`; `bun run build --aot` compiles it to machine code for this machine), or use Docker:
 
 ```sh
 docker build -t smolstat .
@@ -87,7 +87,7 @@ On first start the log prints a setup token. Open the dashboard, enter it and pi
 
 `bun run ci --skip smoke,test` leaves steps out.
 
-On GitHub the checks also compile and smoke-test the binaries for Linux x64/arm64 and macOS arm64 on their own runners, cross-compile macOS x64, and smoke-test the Docker image. A `v*` tag runs all of that first, then publishes the image to GHCR and the tested binaries, with checksums, to a GitHub release.
+On GitHub the checks also compile and smoke-test the binaries for Linux x64/arm64 and macOS arm64 on their own runners, cross-compile macOS x64, and smoke-test the Docker image. A `v*` tag runs all of that first, then publishes the linux/amd64 image to GHCR and the tested binaries, with checksums, to a GitHub release.
 
 ## Track
 
